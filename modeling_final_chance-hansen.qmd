@@ -9,7 +9,8 @@ format:
     toc-title: "Contents"
     toc-depth: 2
     number-sections: true
-    code-fold: false
+    code-fold: true
+    code-summary: "Show Python code"
     code-tools: true
     embed-resources: true
     theme: cosmo
@@ -27,15 +28,15 @@ jupyter: python3
 ---
 # Introduction
 
-PBS Utah is looking for a process to prospect for donors who will give $2K-$15K/year. They have a $2M/year funding shortfall (on average). And about 1,000 officer reviews to do. How do you pick who to review first?
+PBS Utah faced an annual funding gap of about $2 million and wanted a repeatable way to identify prospects for $2,000 to $15,000 in annual giving. I used 1,000 reviews as a working capacity assumption to test which donors the team might review first.
 
-Our analytical question: among people giving more than $0 but less than $1,200 this fiscal year, who will reach at least $2,000 next year?
+Among donors who gave more than $0 and less than $1,200 in a fiscal year, who reached at least $2,000 the following year?
 
-One line per person scored as of June 30th with fiscal years July to June. Positive person-paid gifts and deduplicated soft credits for organization-paid gifts (and person-credited) are considered recognized giving.
+Each row represents one person scored on June 30. Recognized giving includes positive direct payments and deduplicated soft credits for organization-paid gifts attributed to the person.
 
-Everything is based on synthetic data. We keep former major donors and we separate reactivation from progression if we can see history of that.
+The analysis uses synthetic data. Where giving history is available, I distinguish former major donors returning to higher giving from donors reaching that level for the first time in the observed history.
 
-This executes on all the analysis across the nine source CSVs. Cleaning, feature engineering, both sets of modeling rounds. Model picking based on past years. All tables and figures of results you see below.
+The notebook builds the donor-year data from nine source tables, runs both modeling rounds, selects a model using earlier years, and reports how that model performs in a later year.
 
 ```{python}
 #| label: setup
@@ -426,9 +427,9 @@ progress("features_built")
 
 ## Benchmarks and validation
 
-Used random ranking and then ran a simple rule that sorts donors by current giving.
+I compared each model with random ranking and a simple rule that sorts donors by current-year giving.
 
-The main measure is **precision in the top 1,000**— The recall is the fraction of upgrades captured. Average precision gives the ranking quality for a variety of list sizes. Filtering by mean precision of top 1,000 for donors that were not contacted.
+**Precision at 1,000** is the share of the first 1,000 ranked prospects who reached $2,000. Recall is the share of all observed upgrades that the list captured. Average precision summarizes ranking quality across cutoffs. I selected the model on mean precision at 1,000 across validation years among donors who had not been contacted.
 
 | Training score years | Validation score year | Outcome year |
 |---|---|---|
@@ -436,15 +437,15 @@ The main measure is **precision in the top 1,000**— The recall is the fraction
 | FY2021–22 | FY2023 | FY2024 |
 | FY2021–23 | FY2024 | FY2025 |
 
-I found the same people can reappear in a later year, as in annual rescoring. Also the household records from the same year stay together. Preprocessing is fitted inside each of the training folds while a separate check excludes entire households from every training year.
+The same donor can reappear in a later year, as they would in an annual ranking. Each split keeps household records from the same year together. I fit preprocessing within each training fold and ran a separate check on households excluded from all training years.
 
 FY2025 scores with FY2026 outcomes are a later year stress check. The EDA and earlier rounds of testing and modeling already examined that same period.
 
 ## Candidate models and metrics
 
-So round 1 compares regularized logistic regression, random forests and boosting, including untreated-only training and a $1,200 auxiliary target. Round 2 tests the behavior features, segment interactions, separate reactivation models, joint giving tiers and a channel feature ablation. The small parameter grids limit tuning against very few events.
+Round 1 compares regularized logistic regression, random forests, and boosting. It also tests training only on donors who had not been contacted and using $1,200 as an auxiliary target. Round 2 adds giving behavior, tests separate models for returning major donors, and checks whether gift-channel features improve ranking. Both rounds use small parameter grids because upgrades are rare.
 
-Turns out the logistic regression is easier to inspect but it also assumes simpler relationships. For the trees, they capture thresholds and interactions, but the problem is that it can fit events that are sparcely spaced too closely. The forest minimum-leaf setting and boosting penalties do constrain that flexibility though. The auxiliary $1,200 score is evaluated as a ranking but it is not able to become the final $2,000 model.
+Logistic regression is easier to inspect. Tree models can capture thresholds and interactions, though they can also overfit when outcomes are rare. Minimum leaf sizes and boosting penalties limit that flexibility. The $1,200 model serves as a comparison. The final model is selected from candidates trained on the $2,000 outcome.
 
 ```{python}
 #| label: metrics
@@ -914,12 +915,12 @@ show_table(calibration[["method", "scope", "brier", "log_loss", "mean_prediction
            percent=["mean_prediction", "prevalence"], digits=6)
 ```
 
-The contact-rate intervals are approximate as they treat records as independent. Also some score-year features may already reflect contact so subgroup contact contrasts can't find individual treatment effects. It's possible that with more calibration it could improve probability error without needing to fix the review list, but I didn't find that result.
+The contact-rate intervals assume independent records, so they are approximate. Some score-year features may already reflect outreach. I use these comparisons to describe observed differences between groups. I also tested whether recalibration improved the predicted probabilities and found no clear improvement.
 
 ## Results
 
-- Best model at annual capacity: R1 | Forest leaf=200. Mean validation precision at1,000 was 0.43%, versus 0.35% for the giving rule. That is about 0.84 additional observed upgrades per validation-year list.
-- The later-year gain was small: the model captured 5 of 8 upgrades among donors not contacted, versus 4 for the rule. The uncertainty and small event count don't suggest that improvement was influenced.
+- The selected random forest used a minimum leaf size of 200. Its mean validation precision at 1,000 was 0.43%, versus 0.35% for the giving rule. That is about one additional observed upgrade per 1,000-person list.
+- In the exploratory FY2025–FY2026 check, the model found five of eight upgrades among donors who were not contacted, compared with four for the rule. The paired-household uncertainty interval included zero, so the comparison did not establish an improvement.
 - Smaller lists can favor different methods: R2 | Behavior boosting reached mean validation precision at 125 of 2.40%, versus 1.91% for the rule.
 - Reactivation is a distinct opportunity: 125 eligible records with a prior modern major year produced 21 later-year upgrades.
 - The model can supplement officer review: its top 1,000 included 668 names outside the historical officer list, including the 2 observed upgrades.
@@ -956,4 +957,4 @@ display(Markdown(f"Completed run: `{run_id}`. Results saved in "
 
 ## AI Note
 
-I used Codex and Claude Code to write the code for the models. I used ChatGPT for planning and thinking out the process. I ususally had either claude or codex to validate the other's results when I wanted to ensure it was accurate.
+I used ChatGPT to plan the analysis and Codex and Claude Code to help write the modeling code. I also used the coding tools to cross-check selected results. The notebook records the model settings, validation years, benchmarks, and diagnostics so readers can inspect how the results were produced.

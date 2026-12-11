@@ -961,7 +961,9 @@ Because the outcome is so rare, overall accuracy and ROC AUC can look good even 
 
 The outcome rate changes across years. The FY2025 scoring group has `r target_by_year[score_fy == 2025, events_2000]` events and a rate of `r percent(target_by_year[score_fy == 2025, rate_2000], accuracy = 0.001)`, compared with `r percent(target_by_year[score_fy < 2025, sum(events_2000) / sum(eligible_donors)], accuracy = 0.001)` in the earlier years combined. The business statement records a federal funding loss in 2025, so the latest outcome year may reflect a different fundraising environment. The timing suggests a possible shift, but the data do not show that the funding loss caused the higher rate.
 
-**New question raised by the EDA:** Will a model trained on earlier, lower-rate years give accurate probabilities for the FY2026 outcome year? Random cross-validation cannot answer this time-based question. The FY2025 scoring group must remain separate as the final historical test.
+**New question raised by the EDA:** Will a model trained on earlier, lower-rate years give accurate probabilities for the FY2026 outcome year? This calls for evaluation on a separate, later cohort.
+
+**Portfolio update (December 11, 2026).** The table below records the original EDA validation proposal. By the time I finalized the modeling notebook, FY2025 scores and FY2026 outcomes had already been examined. I used earlier years for model selection and treated the later period as an exploratory stress check.
 
 ```{r}
 #| label: tbl-validation-design
@@ -1283,7 +1285,7 @@ Cultivation and portfolio fields are intentionally left out. They record which d
 - The business question concerns movement to higher giving, not whether someone makes any future gift. Eligible donors gave more than $0 but less than $1,200 in the score year. The primary outcome is giving at least $2,000 in the next fiscal year.
 - The $2,000 outcome is extremely rare but has enough examples for a cautious ranking experiment. The $5,000, $10,000, and approximate $15,000 tiers do not have enough outcomes for separate models.
 - Nearly half of the FY2022–FY2025 $2,000 outcomes are former major donors returning to higher giving. PBS Utah must decide whether they belong in the main ranking or in a separate reactivation list.
-- The FY2025 scoring group has a higher outcome rate than earlier groups. It should remain separate as the final historical test so changes over time remain visible.
+- The FY2025 scoring group has a higher outcome rate than earlier groups. The modeling notebook uses this previously examined group as an exploratory stress check.
 - Only three early scoring groups have complete three-year follow-up, and their outcome periods overlap. The three-year target should remain a secondary test.
 
 ## Important predictors
@@ -1319,7 +1321,7 @@ Current amount, historical amount, gift count, active months, and recurring amou
 
 ## Recommended next steps for modeling
 
-1. Train a simple $2,000 ranking model on FY2022–FY2023, make model choices using FY2024, and reserve FY2025 as the final test with FY2026 outcomes. Use FY2021 only to check a giving-history-only model.
+1. Use earlier fiscal years to develop the $2,000 ranking model and report the exploratory FY2025–FY2026 check separately. Reserve a new, unseen period for independent validation when more history is available.
 2. Compare a small logistic regression, a penalized logistic regression, and one shallow tree-based model. Choose settings based on precision or lift at the number of prospects fundraisers can actually review, not overall accuracy.
 3. Add feature groups in stages: giving history first, then continuity, legacy and campaign context, and Passport last. Report how much each group improves the model and how many donors have the required data.
 4. Confirm whether former major donors belong in the main ranking. Compare a combined model with separate reporting or separate models for former major donors and donors who have never reached $1,200 in the observed modern history.

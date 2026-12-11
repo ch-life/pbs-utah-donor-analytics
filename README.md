@@ -8,10 +8,10 @@ PBS Utah’s Major Gifts team faced an approximately $2 million annual funding g
 
 | Notebook | What I investigated | Read the results |
 | --- | --- | --- |
-| [Exploratory analysis · R](pbs_eda_chance-hansen.qmd) | Built annual giving totals, checked which information would have been available at each scoring date, and examined which donors later reached $2,000. | [Download the HTML report](reports/pbs-eda.html) |
-| [Donor ranking · Python](modeling_final_chance-hansen.qmd) | Benchmarked two rounds of models against a giving-history rule and tested whether results held across years, review-list sizes, and donor groups. | [Download the HTML report](reports/donor-ranking.html) |
+| [Exploratory analysis · R](pbs_eda_chance-hansen.qmd) | Built annual giving totals, checked which information would have been available at each scoring date, and examined which donors later reached $2,000. | [EDA report (HTML)](reports/pbs-eda.html) |
+| [Donor ranking · Python](modeling_final_chance-hansen.qmd) | Benchmarked two rounds of models against a giving-history rule and tested whether results held across years, review-list sizes, and donor groups. | [Modeling report (HTML)](reports/donor-ranking.html) |
 
-Use GitHub’s download button on each HTML file, then open it in a browser for the figures, tables, and table of contents.
+On each report’s GitHub file page, select **Download raw file**, then open the downloaded HTML in your browser to see the figures, tables, and table of contents.
 
 ## What I contributed
 
@@ -21,7 +21,7 @@ I built an individual donor-year analysis in R and a ranking experiment in Pytho
 
 *The $500–$1,199 group accounted for 76 of the 112 upgrades, which made current giving a natural benchmark.*
 
-I used earlier fiscal years to select models and measured precision at the number of prospects staff might actually review. At 1,000 reviews, the selected random forest averaged **0.43% precision versus 0.35%** for the giving-history rule in rolling validation. In a later year we had already examined, the model found five of eight observed upgrades among donors who were not contacted. The rule found four. With so few upgrades, I would use the model as a second source of prospects for staff review.
+I used earlier fiscal years to select models and measured precision at the number of prospects staff might actually review. At 1,000 reviews, the selected random forest averaged **0.43% precision versus 0.35%** for the giving-history rule in rolling validation. In the exploratory check using FY2025 scores and FY2026 outcomes, the model found five of eight upgrades among donors who were not contacted, compared with four for the rule. The uncertainty interval for the difference included zero. I would use the model as a second source of prospects for staff review.
 
 ## What our team delivered
 
