@@ -5111,7 +5111,8 @@ Figure 2: Next-year $2,000 outcome rate by scoring group
 <section id="question-2-can-the-latest-year-serve-as-a-fair-test" class="level2">
 <h2 class="anchored" data-anchor-id="question-2-can-the-latest-year-serve-as-a-fair-test">Question 2: Can the latest year serve as a fair test?</h2>
 <p>The outcome rate changes across years. The FY2025 scoring group has 42 events and a rate of 0.128%, compared with 0.055% in the earlier years combined. The business statement records a federal funding loss in 2025, so the latest outcome year may reflect a different fundraising environment. The timing suggests a possible shift, but the data do not show that the funding loss caused the higher rate.</p>
-<p><strong>New question raised by the EDA:</strong> Will a model trained on earlier, lower-rate years give accurate probabilities for the FY2026 outcome year? Random cross-validation cannot answer this time-based question. The FY2025 scoring group must remain separate as the final historical test.</p>
+<p><strong>New question raised by the EDA:</strong> Will a model trained on earlier, lower-rate years give accurate probabilities for the FY2026 outcome year? This calls for evaluation on a separate, later cohort.</p>
+<p><strong>Portfolio update (December 11, 2026).</strong> The table below records the original EDA validation proposal. By the time I finalized the modeling notebook, FY2025 scores and FY2026 outcomes had already been examined. I used earlier years for model selection and treated the later period as an exploratory stress check.</p>
 <div class="cell">
 <details class="code-fold">
 <summary>Show code</summary>
@@ -5825,7 +5826,7 @@ Figure 5: Correlations among transformed giving-history predictors
 <li>The business question concerns movement to higher giving, not whether someone makes any future gift. Eligible donors gave more than $0 but less than $1,200 in the score year. The primary outcome is giving at least $2,000 in the next fiscal year.</li>
 <li>The $2,000 outcome is extremely rare but has enough examples for a cautious ranking experiment. The $5,000, $10,000, and approximate $15,000 tiers do not have enough outcomes for separate models.</li>
 <li>Nearly half of the FY2022–FY2025 $2,000 outcomes are former major donors returning to higher giving. PBS Utah must decide whether they belong in the main ranking or in a separate reactivation list.</li>
-<li>The FY2025 scoring group has a higher outcome rate than earlier groups. It should remain separate as the final historical test so changes over time remain visible.</li>
+<li>The FY2025 scoring group has a higher outcome rate than earlier groups. The modeling notebook uses this previously examined group as an exploratory stress check.</li>
 <li>Only three early scoring groups have complete three-year follow-up, and their outcome periods overlap. The three-year target should remain a secondary test.</li>
 </ul>
 </section>
@@ -5869,7 +5870,7 @@ Figure 5: Correlations among transformed giving-history predictors
 <section id="recommended-next-steps-for-modeling" class="level2">
 <h2 class="anchored" data-anchor-id="recommended-next-steps-for-modeling">Recommended next steps for modeling</h2>
 <ol type="1">
-<li>Train a simple $2,000 ranking model on FY2022–FY2023, make model choices using FY2024, and reserve FY2025 as the final test with FY2026 outcomes. Use FY2021 only to check a giving-history-only model.</li>
+<li>Use earlier fiscal years to develop the $2,000 ranking model and report the exploratory FY2025–FY2026 check separately. Reserve a new, unseen period for independent validation when more history is available.</li>
 <li>Compare a small logistic regression, a penalized logistic regression, and one shallow tree-based model. Choose settings based on precision or lift at the number of prospects fundraisers can actually review, not overall accuracy.</li>
 <li>Add feature groups in stages: giving history first, then continuity, legacy and campaign context, and Passport last. Report how much each group improves the model and how many donors have the required data.</li>
 <li>Confirm whether former major donors belong in the main ranking. Compare a combined model with separate reporting or separate models for former major donors and donors who have never reached $1,200 in the observed modern history.</li>
