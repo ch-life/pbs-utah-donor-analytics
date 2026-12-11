@@ -1,0 +1,959 @@
+---
+title: "PBS Utah: Finding the Next Mid-Tier Donor"
+subtitle: "A reproducible comparison of donor-ranking models"
+author: "Chance Hansen"
+date: 2026-11-05
+format:
+  html:
+    toc: true
+    toc-title: "Contents"
+    toc-depth: 2
+    number-sections: true
+    code-fold: false
+    code-tools: true
+    embed-resources: true
+    theme: cosmo
+    fig-width: 9
+    fig-height: 4.5
+execute:
+  enabled: true
+  echo: true
+  warning: false
+  message: false
+  cache: false
+  error: false
+  daemon: false
+jupyter: python3
+---
+# Introduction
+
+PBS Utah is looking for a process to prospect for donors who will give $2K-$15K/year. They have a $2M/year funding shortfall (on average). And about 1,000 officer reviews to do. How do you pick who to review first?
+
+Our analytical question: among people giving more than $0 but less than $1,200 this fiscal year, who will reach at least $2,000 next year?
+
+One line per person scored as of June 30th with fiscal years July to June. Positive person-paid gifts and deduplicated soft credits for organization-paid gifts (and person-credited) are considered recognized giving.
+
+Everything is based on synthetic data. We keep former major donors and we separate reactivation from progression if we can see history of that.
+
+This executes on all the analysis across the nine source CSVs. Cleaning, feature engineering, both sets of modeling rounds. Model picking based on past years. All tables and figures of results you see below.
+
+```{python}
+#| label: setup
+from pathlib import Path
+from datetime import datetime, timezone
+import os, json, hashlib, platform, warnings
+import numpy as np
+import pandas as pd
+import duckdb, sklearn, scipy, joblib
+from scipy.special import logit
+from scipy.stats import norm
+from sklearn.pipeline import make_pipeline
+from sklearn.impute import SimpleImputer
+from sklearn.preprocessing import StandardScaler
+from sklearn.linear_model import LogisticRegression
+from sklearn.ensemble import RandomForestClassifier, HistGradientBoostingClassifier
+from sklearn.metrics import (average_precision_score, roc_auc_score, log_loss,
+                            brier_score_loss, confusion_matrix)
+import matplotlib.pyplot as plt
+from IPython.display import display, Markdown
+
+SEED = 6813
+ROOT = Path.cwd().resolve()
+TABLE_DIR = Path(os.environ.get("PBS_TABLES", str(ROOT / "tables"))).resolve()
+FILES = ["constituents_w_memberships.csv", "unite_payments.csv", "soft_credits.csv",
+         "team_approach_legacy_payments.csv", "campaign_codes.csv", "campaign_members.csv",
+         "passport_viewing.csv", "cultivation.csv", "officer_portfolios.csv"]
+for name in FILES:
+    path = TABLE_DIR / name
+    if not path.is_file():
+        raise FileNotFoundError(f"Required source CSV is missing: {path}")
+    with path.open("rb") as stream:
+        if stream.read(80).startswith(b"version https://git-lfs"):
+            raise ValueError(f"Download the Git LFS data, not a pointer file: {path}")
+
+# Fresh directory preserves first runs and history
+run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
+OUT = ROOT / "modeling" / "final" / "executions" / run_id
+OUT.mkdir(parents=True, exist_ok=False)
+pd.set_option("display.max_rows", 45)
+pd.set_option("display.max_columns", 12)
+pd.set_option("display.float_format", lambda v: f"{v:.4f}")
+plt.rcParams.update({"axes.spines.top": False, "axes.spines.right": False,
+                     "figure.dpi": 120, "axes.grid": True, "grid.alpha": .15})
+
+def progress(stage, **details):
+    # Record progress
+    (OUT / "progress.json").write_text(json.dumps({"stage": stage, **details}, indent=2))
+
+def show_table(frame, percent=(), digits=4):
+    shown = frame.copy()
+    for col in percent:
+        shown[col] = shown[col].map(lambda v: f"{v:.2%}" if pd.notna(v) else "—")
+    display(shown.round(digits))
+
+progress("inputs_checked", run_id=run_id)
+```
+
+# Data Preparation
+
+I follow our EDA group definitions of populations and targets, then filtered out any duplicate soft credits. Then exclude unmatched recipients. I filtered out organization hard credits for person totals, so that we're not double counting gifts. Legacy household gifts are a history but don't represent dollars at this level.
+
+Cultivation and officer assignment aren't predictors, but evaluation fields. I use passport data, but lag it by one fiscal year, then flag an observation variable to distinguish between missing coverage vs. observed viewing.
+
+## Clean the sources and build the donor-year table
+
+```{python}
+#| label: prepare-donor-panel
+def build_panel():
+    """Clean all sources and create score-date features and next-year outcomes."""
+    con = duckdb.connect()
+    con.execute("SET threads=4")
+    q = lambda sql: con.execute(sql).df()
+    src = lambda name: str(TABLE_DIR / name)
+    con.execute(f"""
+    CREATE TABLE cons AS SELECT * FROM read_csv('{src("constituents_w_memberships.csv")}', all_varchar=true);
+    CREATE TABLE persons AS SELECT "Constituent ID" AS cid, "Spouse Constituent ID" AS spouse_id
+      FROM cons WHERE "Primary Constituent Type" <> 'Organization';
+
+    CREATE TABLE pay_raw AS SELECT * FROM read_csv('{src("unite_payments.csv")}',
+      types={{'donor_id':'VARCHAR','payment_amount':'DOUBLE','credit_date':'DATE'}});
+    CREATE TABLE pay AS SELECT donor_id AS cid, credit_date AS d, payment_amount AS amt,
+      pledge_gift_type, gift_type, tender_type, marketing_code,
+      year(credit_date) + (month(credit_date) >= 7)::INT AS fy
+      FROM pay_raw WHERE payment_amount > 0 AND donor_id IN (SELECT cid FROM persons);
+
+    CREATE TABLE soft_raw AS SELECT * FROM read_csv('{src("soft_credits.csv")}',
+      types={{'Credit Amount':'DOUBLE','Credit Date':'DATE'}});
+    CREATE TABLE soft AS SELECT DISTINCT * FROM soft_raw;
+    CREATE TABLE softp AS SELECT "Soft Credit Constituent ID" AS cid, "Credit Date" AS d,
+      "Credit Amount" AS amt, "Hard Credit Org Type" AS org_type,
+      year("Credit Date") + (month("Credit Date") >= 7)::INT AS fy
+      FROM soft WHERE "Credit Amount" > 0 AND "Soft Credit Constituent ID" IN (SELECT cid FROM persons);
+
+    CREATE TABLE legacy AS SELECT ta_account_id, gift_kind, gift_type,
+      CAST(gift_date AS DATE) AS d, CAST(payment_amount AS DOUBLE) AS amt,
+      CAST(constituent_id_1 AS VARCHAR) AS c1, CAST(constituent_id_2 AS VARCHAR) AS c2,
+      year(CAST(gift_date AS DATE)) + (month(CAST(gift_date AS DATE)) >= 7)::INT AS fy
+      FROM read_csv('{src("team_approach_legacy_payments.csv")}', all_varchar=true);
+
+    CREATE TABLE codes AS SELECT * FROM read_csv('{src("campaign_codes.csv")}', all_varchar=true);
+    CREATE TABLE members AS SELECT constituent_id AS cid, marketing_code,
+      year(CAST(campaign_start_date AS DATE)) + 1 AS fy          -- start date is July 1 of the FY
+      FROM read_csv('{src("campaign_members.csv")}', all_varchar=true);
+    CREATE TABLE passport AS SELECT * FROM read_csv('{src("passport_viewing.csv")}',
+      types={{'constituent_id':'VARCHAR'}});
+    CREATE TABLE cult AS SELECT * FROM read_csv('{src("cultivation.csv")}', types={{'synthetic_id':'VARCHAR'}});
+    CREATE TABLE ports AS SELECT * FROM read_csv('{src("officer_portfolios.csv")}', all_varchar=true);
+    """)
+    con.execute("""
+    CREATE TABLE rg AS
+    SELECT cid, fy, sum(amt) AS giving, sum(hard) AS hard, sum(soft) AS soft FROM (
+      SELECT cid, fy, amt, amt AS hard, 0 AS soft FROM pay
+      UNION ALL SELECT cid, fy, amt, 0, amt FROM softp) GROUP BY 1, 2;
+    """)
+    con.execute("""
+    CREATE TABLE elig AS
+    SELECT a.cid AS cid, a.fy AS t, a.giving AS g_t,
+      coalesce(n1.giving, 0) AS g_next,
+      greatest(coalesce(n1.giving,0), coalesce(n2.giving,0), coalesce(n3.giving,0)) AS g_max3
+    FROM rg a
+    LEFT JOIN rg n1 ON n1.cid = a.cid AND n1.fy = a.fy + 1
+    LEFT JOIN rg n2 ON n2.cid = a.cid AND n2.fy = a.fy + 2
+    LEFT JOIN rg n3 ON n3.cid = a.cid AND n3.fy = a.fy + 3
+    WHERE a.fy BETWEEN 2021 AND 2025 AND a.giving < 1200;
+    """)
+    con.execute("""
+    CREATE TABLE f_pay AS
+    SELECT e.cid, e.t,
+      sum(p.amt)       FILTER (WHERE p.fy = e.t)                                   AS hard_t,
+      count(*)         FILTER (WHERE p.fy = e.t)                                   AS n_pay_t,
+      count(DISTINCT month(p.d)) FILTER (WHERE p.fy = e.t)                         AS months_paid_t,
+      count(*)         FILTER (WHERE p.fy = e.t AND p.pledge_gift_type='Recurring') AS n_rec_t,
+      sum(p.amt)       FILTER (WHERE p.fy = e.t AND p.pledge_gift_type='Outright')  AS outright_t,
+      arg_max(p.amt, p.d) FILTER (WHERE p.fy = e.t AND p.pledge_gift_type='Recurring') * 12 AS annualized_recurring_t,
+      max(p.amt)       FILTER (WHERE p.fy = e.t)                                   AS max_gift_t,
+      max(p.amt)                                                                   AS max_gift_modern,
+      count(DISTINCT p.fy)                                                         AS modern_years_active,
+      min(p.fy)                                                                    AS first_modern_fy,
+      count(*)         FILTER (WHERE p.gift_type = 'Upgrade')                      AS n_upgrade_gifts
+    FROM elig e JOIN pay p ON p.cid = e.cid AND p.fy <= e.t
+    GROUP BY 1, 2;
+
+    CREATE TABLE f_soft AS
+    SELECT e.cid, e.t, count(*) AS n_soft, sum(s.amt) AS soft_amt_to_t,
+      bool_or(s.org_type = 'DAF Sponsor') AS has_daf
+    FROM elig e JOIN softp s ON s.cid = e.cid AND s.fy <= e.t GROUP BY 1, 2;
+
+    -- Legacy history per linked person: counts/recency only, never summed household dollars
+    CREATE TABLE leg_person AS
+    SELECT cid, count(*) AS legacy_gifts, count(DISTINCT fy) AS legacy_years, min(fy) AS legacy_first_fy,
+      max(fy) AS legacy_last_fy
+    FROM (SELECT c1 AS cid, fy FROM legacy WHERE c1 IS NOT NULL
+          UNION ALL SELECT c2, fy FROM legacy WHERE c2 IS NOT NULL) GROUP BY 1;
+
+    -- Solicitation assignment only; response fields deliberately not read
+    CREATE TABLE f_sol AS
+    SELECT e.cid, e.t,
+      count(*) FILTER (WHERE m.fy = e.t) AS solicit_t,
+      count(*) FILTER (WHERE m.fy = e.t AND c."Communication Method" IN ('Phone','In-Person')) AS solicit_personal_t
+    FROM elig e JOIN members m ON m.cid = e.cid AND m.fy <= e.t
+    LEFT JOIN codes c ON c."Marketing Code" = m.marketing_code
+    GROUP BY 1, 2;
+
+    CREATE TABLE f_pp AS
+    SELECT e.cid, e.t,
+      bool_or(p.fiscal_year = e.t) AS pp_observed_t,
+      sum(p.titles_viewed) FILTER (WHERE p.fiscal_year = e.t) AS pp_titles_t
+    FROM elig e JOIN passport p ON p.constituent_id = e.cid AND p.fiscal_year <= e.t GROUP BY 1, 2;
+    """)
+
+    panel = q("""
+    SELECT e.*, (e.g_next >= 2000)::INT AS y2k, (e.g_next >= 1200)::INT AS y1200,
+      prev.giving AS g_prev,
+      fp.* EXCLUDE (cid, t), fs.* EXCLUDE (cid, t), lp.* EXCLUDE (cid), so.* EXCLUDE (cid, t), pp.* EXCLUDE (cid, t),
+      pr.spouse_id
+    FROM elig e
+    LEFT JOIN rg prev  ON prev.cid = e.cid AND prev.fy = e.t - 1
+    LEFT JOIN f_pay fp ON fp.cid = e.cid AND fp.t = e.t
+    LEFT JOIN f_soft fs ON fs.cid = e.cid AND fs.t = e.t
+    LEFT JOIN leg_person lp ON lp.cid = e.cid
+    LEFT JOIN f_sol so ON so.cid = e.cid AND so.t = e.t
+    LEFT JOIN f_pp pp ON pp.cid = e.cid AND pp.t = e.t
+    LEFT JOIN persons pr ON pr.cid = e.cid
+    """)
+    p = panel
+    for c in ["hard_t","n_pay_t","months_paid_t","n_rec_t","outright_t","annualized_recurring_t","n_soft",
+              "soft_amt_to_t","solicit_t","solicit_personal_t","n_upgrade_gifts","modern_years_active"]:
+        p[c] = p[c].fillna(0)
+    p["is_recurring_t"]   = (p.n_rec_t > 0).astype(int)
+    p["has_outright_t"]   = (p.outright_t > 0).astype(int)
+    p["has_soft"]         = (p.n_soft > 0).astype(int)
+    p["has_daf"]          = p.has_daf.fillna(False).astype(int)
+    p["has_legacy"]       = p.legacy_gifts.notna().astype(int)
+    p["pp_observed_t"]    = p.pp_observed_t.fillna(False).astype(int)
+    p["first_fy"]         = p[["legacy_first_fy", "first_modern_fy"]].min(axis=1)
+    p["tenure_years"]     = p.t - p.first_fy + 1
+    p["prev_known"]       = p.t > 2021            # FY2020 lives in the household-level legacy system
+    p["growth_vs_prev"]   = np.where(p.prev_known, p.g_t / p.g_prev.fillna(0).replace(0, np.nan), np.nan)
+    p["household"]        = np.where(p.spouse_id.notna() & (p.spouse_id < p.cid), p.spouse_id, p.cid)
+    BASE2K = p.y2k.mean()
+    # Additional history is always restricted to FY <= scoring FY
+    extra = con.execute('''
+      SELECT e.cid, e.t, max(r.giving) FILTER (WHERE r.fy < e.t) AS prior_max,
+        avg(r.giving) AS mean_giving, stddev_pop(r.giving) AS sd_giving
+      FROM elig e JOIN rg r ON r.cid=e.cid AND r.fy<=e.t GROUP BY 1,2
+    ''').df()
+    recency = con.execute('''SELECT e.cid,e.t,
+      date_diff('day',max(d),make_date(e.t,6,30)) AS recency_days
+      FROM elig e JOIN (SELECT cid,d,fy FROM pay UNION ALL SELECT cid,d,fy FROM softp) a
+      ON a.cid=e.cid AND a.fy<=e.t GROUP BY 1,2''').df()
+    lag = con.execute('''SELECT e.cid,e.t, sum(titles_viewed) AS pp_titles_lag
+      FROM elig e JOIN passport a ON a.constituent_id=e.cid AND a.fiscal_year=e.t-1
+      GROUP BY 1,2''').df()
+    cult = con.execute('SELECT synthetic_id AS cid,fiscal_year AS t,contacted,holdout,selected FROM cult').df()
+    p = p.merge(extra, on=['cid','t'], validate='one_to_one').merge(recency,on=['cid','t'],validate='one_to_one')
+    p = p.merge(lag,on=['cid','t'],how='left',validate='one_to_one').merge(cult,on=['cid','t'],how='left',validate='one_to_one')
+    for col in ['contacted','holdout','selected']:
+        p[col] = p[col].eq(True)
+    # Connected spouse components handle asymmetric links
+    parent = {}
+    def find(x):
+        parent.setdefault(x,x)
+        if parent[x] != x: parent[x] = find(parent[x])
+        return parent[x]
+    for row in con.execute('SELECT cid,spouse_id FROM persons').df().itertuples():
+        find(row.cid)
+        if pd.notna(row.spouse_id):
+            a,b = find(row.cid),find(row.spouse_id)
+            parent[max(a,b)] = min(a,b)
+    p['household'] = p.cid.map(find)
+    p['group_test'] = p.household.map(lambda s: int(hashlib.sha256(s.encode()).hexdigest()[:8],16)%5==0)
+    assert not p.duplicated(['cid','t']).any()
+    assert len(p)==160919 and p.y2k.sum()==112, 'Target differs from group EDA'
+    assert (p.recency_days>=0).all()
+    con.close()
+    return p
+```
+
+```{python}
+#| label: run-preparation
+# Canonical order makes seeded forest sampling reproducible
+p = build_panel().sort_values(["cid", "t"]).reset_index(drop=True)
+cohorts = p.groupby("t").agg(records=("cid", "size"), upgrades=("y2k", "sum"),
+    secondary_upgrades=("y1200", "sum"), contacted=("contacted", "sum"))
+cohorts["upgrade_rate"] = cohorts.upgrades / cohorts.records
+cohorts.to_csv(OUT / "cohorts.csv")
+show_table(cohorts, percent=["upgrade_rate"])
+display(Markdown(f"The analysis contains **{len(p):,} donor-year records** and "
+                 f"**{int(p.y2k.sum())} upgrades** ({p.y2k.mean():.3%}). "
+                 "Predicting no upgrades would produce high accuracy but no useful review list."))
+progress("panel_built", records=len(p), events=int(p.y2k.sum()))
+```
+
+## Engineer features
+
+Round 1:giving bands, gift frequency and recency, recurring support, tenure, gift channel history and then prior major giving Round 2: adds recent giving changes, adds recurring-payment changes, extra gifts, giving streaks, and time since a previous major year.
+
+Something else to note is that missing comparisons stay unknown. The channel feature test removes explicit soft-credit/DAF predictors, but the recognized giving totals still include those soft credits, so this is not a hard credit only analysis.
+
+```{python}
+#| label: original-features
+def features(p):
+    # Band monetary fields to reduce sensitivity to the synthetic exact-dollar signatures
+    x = pd.DataFrame(index=p.index)
+    for col in ['g_t','max_gift_t','prior_max','soft_amt_to_t','annualized_recurring_t']:
+        x[col+'_band'] = pd.cut(p[col].fillna(0),[-1,0,100,250,600,1200,2000,5000,np.inf],labels=False).astype(float)
+    for col in ['n_pay_t','months_paid_t','modern_years_active','tenure_years',
+                'legacy_years','n_upgrade_gifts','recency_days']:
+        x[col] = p[col].clip(upper=3650 if col=='recency_days' else 40)
+    for col in ['has_daf','has_soft','has_legacy','is_recurring_t']:
+        x[col] = p[col].astype(float)
+    x['former_major'] = p.prior_max.fillna(0).ge(1200).astype(float)
+    x['prior_history_known'] = p.t.gt(2021).astype(float)
+    x['returned'] = (p.g_prev.fillna(0)==0).astype(float)
+    ratio = p.g_t / p.g_prev.replace(0,np.nan)
+    x['decline'] = ratio.lt(.9).astype(float)
+    x['growth'] = ratio.gt(1.1).astype(float)
+    x['volatility'] = (p.sd_giving / p.mean_giving.replace(0,np.nan)).clip(0,10)
+    # Missing engagement remains missing. Fold fitted median plus observation flag.
+    x['pp_observed_lag'] = p.pp_titles_lag.notna().astype(float)
+    x['pp_titles_lag'] = np.log1p(p.pp_titles_lag)
+    return x
+```
+
+```{python}
+#| label: behavior-features
+def build_behavior(p):
+    """Aggregate dated events at each donor's score date; never use next-year gifts."""
+    con=duckdb.connect(); con.execute('SET threads=4')
+    spine=p[['cid','t']].copy(); con.register('spine',spine)
+    con.execute(f'''CREATE TABLE hard AS SELECT donor_id AS cid, CAST(credit_date AS DATE) d,
+        payment_amount::DOUBLE amt, pledge_gift_type AS mode
+        FROM read_csv('{TABLE_DIR / 'unite_payments.csv'}',all_varchar=true)
+        WHERE payment_amount::DOUBLE>0 AND donor_id IN (SELECT cid FROM spine)''')
+    con.execute(f'''CREATE TABLE soft AS SELECT DISTINCT * FROM read_csv(
+        '{TABLE_DIR / 'soft_credits.csv'}',all_varchar=true)''')
+    con.execute('''CREATE TABLE events AS SELECT cid,d,amt,mode,0 AS soft FROM hard
+        UNION ALL SELECT "Soft Credit Constituent ID", "Credit Date"::DATE,
+        "Credit Amount"::DOUBLE,'Soft',1 FROM soft
+        WHERE "Credit Amount"::DOUBLE>0 AND "Soft Credit Constituent ID" IN (SELECT cid FROM spine)''')
+    con.execute('''CREATE TABLE annual AS SELECT cid,year(d)+(month(d)>=7)::INT AS fy,
+        sum(amt) giving FROM events GROUP BY 1,2''')
+    b=con.execute('''SELECT s.cid,s.t,
+        sum(amt) FILTER (WHERE d>make_date(t,6,30)-INTERVAL 90 DAY) AS recent90,
+        sum(amt) FILTER (WHERE d>make_date(t,6,30)-INTERVAL 180 DAY
+                         AND d<=make_date(t,6,30)-INTERVAL 90 DAY) AS previous90,
+        sum(amt) FILTER (WHERE d>make_date(t,6,30)-INTERVAL 180 DAY) AS recent180,
+        sum(amt) FILTER (WHERE d>=make_date(t-1,7,1) AND d<=make_date(t-1,12,31)) AS firsthalf,
+        sum(amt) FILTER (WHERE d>=make_date(t,1,1)) AS secondhalf,
+        avg(amt) FILTER (WHERE mode='Recurring' AND d>=make_date(t,4,1)) AS recurring_last,
+        avg(amt) FILTER (WHERE mode='Recurring' AND d>=make_date(t-1,7,1)
+                        AND d<=make_date(t-1,9,30)) AS recurring_first,
+        sum(amt) FILTER (WHERE mode='Outright' AND d>=make_date(t-1,7,1)) AS outright_now,
+        count(*) FILTER (WHERE soft=1 AND d>=make_date(t-1,7,1)) AS soft_count_now,
+        sum(amt) FILTER (WHERE soft=1 AND d>=make_date(t-1,7,1)) AS soft_now,
+        date_diff('day',max(d) FILTER (WHERE soft=1),make_date(t,6,30)) AS soft_recency,
+        max(d) AS latest_feature_date
+        FROM spine s JOIN events e ON e.cid=s.cid AND e.d<=make_date(t,6,30)
+        GROUP BY 1,2''').df()
+    history=con.execute('''SELECT s.cid,s.t,
+        count(*) FILTER (WHERE fy<s.t AND giving>=1200) AS prior_major_years,
+        s.t-max(fy) FILTER (WHERE fy<s.t AND giving>=1200) AS years_since_major,
+        avg(giving) FILTER (WHERE fy<s.t) AS prior_giving_mean,
+        count(*) FILTER (WHERE fy<=s.t AND giving>=600) AS years_above600,
+        max(giving) FILTER (WHERE fy=s.t-2) AS giving_two_years_ago,
+        max(giving) FILTER (WHERE fy=s.t-1) AS giving_one_year_ago
+        FROM spine s JOIN annual a ON a.cid=s.cid AND a.fy<=s.t GROUP BY 1,2''').df()
+    streak=con.execute('''SELECT s.cid,s.t,s.t-coalesce(max(y.fy) FILTER (WHERE a.cid IS NULL),2020) AS streak
+        FROM spine s JOIN range(2021,2027) y(fy) ON y.fy<=s.t
+        LEFT JOIN annual a ON a.cid=s.cid AND a.fy=y.fy GROUP BY 1,2''').df()
+    b=b.merge(history,on=['cid','t'],validate='one_to_one').merge(streak,on=['cid','t'],validate='one_to_one')
+    assert len(b)==len(p) and not b.duplicated(['cid','t']).any()
+    assert (pd.to_datetime(b.latest_feature_date)<=pd.to_datetime(b.t.astype(str)+'-06-30')).all()
+    b=b.set_index(['cid','t']).loc[p.set_index(['cid','t']).index].reset_index()
+    con.close()
+    return b
+
+def feature_sets(p,b):
+    original=features(p)
+    behavior=original.copy()
+    # Log amounts allow within-band distinctions
+    # Bands remain as a robustness option
+    for name in ['recent90','previous90','recent180','firsthalf','secondhalf','soft_now','prior_giving_mean']:
+        behavior['log_'+name]=np.log1p(b[name].fillna(0))
+    behavior['recent90_change']=np.log1p(b.recent90.fillna(0))-np.log1p(b.previous90.fillna(0))
+    behavior['halfyear_change']=np.log1p(b.secondhalf.fillna(0))-np.log1p(b.firsthalf.fillna(0))
+    behavior['recurring_change']=np.log1p(b.recurring_last)-np.log1p(b.recurring_first)
+    behavior['recurring_plus_extra']=np.log1p(b.outright_now.fillna(0)).where(p.is_recurring_t.eq(1),0)
+    for name in ['soft_count_now','soft_recency','prior_major_years','years_since_major','years_above600','streak']:
+        behavior[name]=b[name]
+    behavior['major_recency_known']=b.years_since_major.notna().astype(float)
+    behavior['prior_history_major_share']=b.prior_major_years/(p.t-2021).replace(0,np.nan)
+    behavior['two_year_change']=(np.log1p(p.g_t)-np.log1p(b.giving_two_years_ago.fillna(0))).where(p.t.ge(2023))
+    # Preserve unknown pre-FY2021 annual history
+    behavior.loc[p.t.eq(2021),'log_prior_giving_mean']=np.nan
+    continuous=behavior.copy()
+    for name in ['g_t','max_gift_t','prior_max','soft_amt_to_t','annualized_recurring_t']:
+        continuous['log_'+name]=np.log1p(p[name].fillna(0))
+    continuous=continuous.drop(columns=[c for c in continuous if c.endswith('_band')])
+    no_soft=behavior.drop(columns=[c for c in behavior if 'soft' in c or c=='has_daf'])
+    # Amounts and histories still reflect recognized giving; this is channel-feature ablation, not a hard-credit-only target
+    interaction=behavior.copy()
+    former=p.prior_max.fillna(0).ge(1200).astype(float)
+    for name in ['g_t_band','log_recent180','prior_major_years','years_since_major','halfyear_change']:
+        interaction['former_x_'+name]=behavior[name].fillna(0)*former
+    return {'original':original,'behavior':behavior,'continuous':continuous,
+            'no_channel_features':no_soft,'interactions':interaction}
+```
+
+```{python}
+#| label: build-feature-sets
+behavior = build_behavior(p)
+sets = feature_sets(p, behavior)
+feature_inventory = pd.DataFrame([
+    {"feature_set": name, "features": frame.shape[1],
+     "mean_missing_share": frame.isna().mean().mean()}
+    for name, frame in sets.items()])
+show_table(feature_inventory, percent=["mean_missing_share"])
+pd.DataFrame([{ "feature_set": name, "feature": col,
+               "missing_share": frame[col].isna().mean()}
+              for name, frame in sets.items() for col in frame]).to_csv(
+                  OUT / "feature_inventory.csv", index=False)
+progress("features_built")
+```
+
+# Modeling Process
+
+## Benchmarks and validation
+
+Used random ranking and then ran a simple rule that sorts donors by current giving.
+
+The main measure is **precision in the top 1,000**— The recall is the fraction of upgrades captured. Average precision gives the ranking quality for a variety of list sizes. Filtering by mean precision of top 1,000 for donors that were not contacted.
+
+| Training score years | Validation score year | Outcome year |
+|---|---|---|
+| FY2021 | FY2022 | FY2023 |
+| FY2021–22 | FY2023 | FY2024 |
+| FY2021–23 | FY2024 | FY2025 |
+
+I found the same people can reappear in a later year, as in annual rescoring. Also the household records from the same year stay together. Preprocessing is fitted inside each of the training folds while a separate check excludes entire households from every training year.
+
+FY2025 scores with FY2026 outcomes are a later year stress check. The EDA and earlier rounds of testing and modeling already examined that same period.
+
+## Candidate models and metrics
+
+So round 1 compares regularized logistic regression, random forests and boosting, including untreated-only training and a $1,200 auxiliary target. Round 2 tests the behavior features, segment interactions, separate reactivation models, joint giving tiers and a channel feature ablation. The small parameter grids limit tuning against very few events.
+
+Turns out the logistic regression is easier to inspect but it also assumes simpler relationships. For the trees, they capture thresholds and interactions, but the problem is that it can fit events that are sparcely spaced too closely. The forest minimum-leaf setting and boosting penalties do constrain that flexibility though. The auxiliary $1,200 score is evaluated as a ranking but it is not able to become the final $2,000 model.
+
+```{python}
+#| label: metrics
+def hits(y,s,k):
+    # Fractional expected hits at tied cutoff; no favorable arbitrary donor order.
+    g = pd.DataFrame({'s':s,'y':y}).groupby('s').y.agg(['size','sum']).sort_index(ascending=False)
+    take = (min(k,len(y))-(g['size'].cumsum()-g['size'])).clip(lower=0).clip(upper=g['size'])
+    return float((take/g['size']*g['sum']).sum())
+
+def metrics(y,s,prob=True):
+    y,s = np.asarray(y),np.asarray(s)
+    n,ev = len(y),int(y.sum())
+    ap = average_precision_score(y,s) if ev else np.nan
+    out = dict(n=n,events=ev,prevalence=y.mean(),AP=ap,
+               roc_auc=roc_auc_score(y,s) if 0<ev<n else np.nan)
+    for k in [125,500,1000]:
+        h=hits(y,s,k); kk=min(k,n)
+        out.update({f'hits_{k}':h,f'precision_{k}':h/kk,f'recall_{k}':h/ev if ev else np.nan,
+                    f'lift_{k}':(h/kk)/y.mean() if ev else np.nan,
+                    f'fp_{k}':kk-h, f'fn_{k}':ev-h, f'tn_{k}':n-kk-ev+h,
+                    f'f1_{k}':2*h/(kk+ev) if kk+ev else np.nan})
+    if prob:
+        out.update(brier=brier_score_loss(y,s),log_loss=log_loss(y,np.clip(s,1e-12,1-1e-12),labels=[0,1]),
+                   mean_prediction=s.mean())
+        tn,fp,fn,tp=confusion_matrix(y,s>=.5,labels=[0,1]).ravel()
+        out.update(tn=int(tn),fp=int(fp),fn=int(fn),tp=int(tp),accuracy=(tn+tp)/n,
+                   precision_05=tp/(tp+fp) if tp+fp else 0,recall_05=tp/ev if ev else np.nan,
+                   f1_05=2*tp/(2*tp+fp+fn) if 2*tp+fp+fn else 0)
+    return out
+```
+
+```{python}
+#| label: round-one-models
+BASIC = ["g_t_band", "max_gift_t_band", "n_pay_t", "tenure_years", "is_recurring_t"]
+
+def candidates():
+    # Small predeclared grid limits selection noise from very few positive events.
+    return ([dict(name='LR basic C=1',kind='lr',C=1,basic=True)] +
+      [dict(name=f'LR engineered C={c}',kind='lr',C=c) for c in [.03,.3,3]] +
+      [dict(name='LR untreated C=.3',kind='lr',C=.3,untreated=True),
+       dict(name='LR auxiliary $1200 C=.3',kind='lr',C=.3,target='y1200')] +
+      [dict(name=f'Forest leaf={leaf}',kind='rf',leaf=leaf) for leaf in [50,200]] +
+      [dict(name=f'Boosted leaves=7 l2={l2}',kind='hgb',l2=l2) for l2 in [10,100]])
+
+def fit_model(spec,x,p,mask):
+    if spec.get('untreated'): mask = mask & ~p.contacted
+    cols = BASIC if spec.get('basic') else list(x.columns)
+    if spec['kind']=='lr':
+        estimator = make_pipeline(SimpleImputer(strategy='median',keep_empty_features=True),StandardScaler(),
+            LogisticRegression(C=spec['C'],max_iter=2000,random_state=SEED))
+    elif spec['kind']=='rf':
+        estimator = make_pipeline(SimpleImputer(strategy='median',keep_empty_features=True),RandomForestClassifier(
+            n_estimators=160,min_samples_leaf=spec['leaf'],max_features=.8,n_jobs=4,random_state=SEED))
+    else:
+        estimator = HistGradientBoostingClassifier(max_iter=120,max_leaf_nodes=7,
+            min_samples_leaf=100,l2_regularization=spec['l2'],learning_rate=.05,
+            early_stopping=False,random_state=SEED)
+    estimator.fit(x.loc[mask,cols],p.loc[mask,spec.get('target','y2k')])
+    return estimator,cols
+```
+
+```{python}
+#| label: round-two-models
+def specifications():
+    return [
+      dict(name='R1 specification refit',kind='rf',features='original',leaf=200),
+      dict(name='Behavior forest leaf200',kind='rf',features='behavior',leaf=200),
+      dict(name='Behavior forest leaf50',kind='rf',features='behavior',leaf=50),
+      dict(name='Continuous behavior forest',kind='rf',features='continuous',leaf=200),
+      dict(name='Behavior LR C=.03',kind='lr',features='behavior',C=.03),
+      dict(name='Behavior LR C=.3',kind='lr',features='behavior',C=.3),
+      dict(name='Reactivation interactions LR',kind='lr',features='interactions',C=.03),
+      dict(name='Segment-specific LR',kind='segmented',features='behavior',C=.03),
+      dict(name='Behavior boosting',kind='hgb',features='behavior',l2=10),
+      dict(name='Channel-feature ablation forest',kind='rf',features='no_channel_features',leaf=200),
+      dict(name='Shared-tier multinomial LR',kind='ordinal',features='behavior',C=.03),
+      dict(name='Untreated behavior LR',kind='lr',features='behavior',C=.03,untreated=True)
+    ]
+
+def estimator(spec):
+    if spec['kind'] in ['lr','segmented','ordinal']:
+        return make_pipeline(SimpleImputer(strategy='median',keep_empty_features=True),StandardScaler(),
+            LogisticRegression(C=spec['C'],max_iter=2500,random_state=SEED))
+    if spec['kind']=='rf':
+        return make_pipeline(SimpleImputer(strategy='median',keep_empty_features=True),RandomForestClassifier(
+            n_estimators=160,min_samples_leaf=spec['leaf'],max_features=.8,n_jobs=4,random_state=SEED))
+    return HistGradientBoostingClassifier(max_iter=120,max_leaf_nodes=7,min_samples_leaf=100,
+        l2_regularization=spec['l2'],learning_rate=.05,early_stopping=False,random_state=SEED)
+
+def fit_predict(spec,sets,p,train,predict):
+    x=sets[spec['features']]
+    if spec.get('untreated'): train=train & ~p.contacted
+    if spec['kind']=='segmented':
+        # Small separate regressions with fallback when a segment has no positive events
+        former=p.prior_max.fillna(0).ge(1200)
+        fallback=estimator(spec).fit(x.loc[train],p.loc[train,'y2k'])
+        pred=pd.Series(index=p.index[predict],dtype=float); fitted={'fallback':fallback}
+        for segment in [False,True]:
+            tr=train & former.eq(segment); va=predict & former.eq(segment)
+            model=estimator(spec).fit(x.loc[tr],p.loc[tr,'y2k']) if p.loc[tr,'y2k'].nunique()==2 else fallback
+            if va.any(): pred.loc[va]=model.predict_proba(x.loc[va])[:,1]
+            fitted[str(segment)]=model
+        return pred.to_numpy(),fitted
+    if spec['kind']=='ordinal':
+        # Shared multinomial linear predictor uses all tier labels with one regularizer.
+        # This is multinomial no imposed ordinal assumption
+        y=np.select([p.g_next.eq(0),p.g_next.lt(1200),p.g_next.lt(2000)],[0,1,2],default=3)
+        model=estimator(spec).fit(x.loc[train],y[train])
+        classes=list(model.classes_)
+        score=model.predict_proba(x.loc[predict])[:,classes.index(3)]
+    else:
+        model=estimator(spec).fit(x.loc[train],p.loc[train,'y2k'])
+        score=model.predict_proba(x.loc[predict])[:,1]
+    return score,model
+
+def evaluate(p,score,name,year,phase):
+    rows=[]
+    # Segments share the same full population score while subgroup k is capped at available n
+    for scope,mask in [('all',np.ones(len(p),bool)),('untreated',~p.contacted.to_numpy()),
+                       ('not_selected',~p.selected.to_numpy()),
+                       ('first_progression',p.prior_max.fillna(0).lt(1200).to_numpy()),
+                       ('reactivation',p.prior_max.fillna(0).ge(1200).to_numpy())]:
+        if mask.any(): rows.append(dict(model=name,year=year,phase=phase,scope=scope,
+            **metrics(p.y2k.to_numpy()[mask],np.asarray(score)[mask],True)))
+    return rows
+```
+
+```{python}
+#| label: run-cross-validation
+# Keep both experiment rounds
+specs = []
+for spec in candidates():
+    specs.append({**spec, "round": 1, "engine": "first", "features": "original",
+                  "id": "R1 | " + spec["name"]})
+for spec in specifications():
+    specs.append({**spec, "round": 2, "engine": "second", "id": "R2 | " + spec["name"]})
+spec_by_id = {spec["id"]: spec for spec in specs}
+
+def run_fit(spec, train, predict):
+    if spec["engine"] == "first":
+        model, columns = fit_model(spec, sets["original"], p, train)
+        return model.predict_proba(sets["original"].loc[predict, columns])[:, 1], model
+    return fit_predict(spec, sets, p, train, predict)
+
+cv_rows, attempt_rows, prediction_rows = [], [], []
+for year in [2022, 2023, 2024]:
+    train, validate = p.t.lt(year), p.t.eq(year)
+    d = p.loc[validate]
+    reference = None
+    for label, scores in [("Random ranking", np.zeros(len(d))),
+                          ("Giving rule", d.g_t.to_numpy())]:
+        for scope, mask in [("all", np.ones(len(d), dtype=bool)),
+                            ("untreated", ~d.contacted.to_numpy())]:
+            cv_rows.append({"year": year, "round": 0, "model": label, "scope": scope,
+                **metrics(d.y2k.to_numpy()[mask], scores[mask], prob=False)})
+    for spec in specs:
+        reused = spec["round"] == 2 and spec["name"] == "R1 specification refit"
+        if reused:
+            scores = reference.copy()  # Same estimator, feature set and training rows.
+        else:
+            scores, model = run_fit(spec, train, validate)
+        if spec["round"] == 1 and spec["name"] == "Forest leaf=200":
+            reference = scores.copy()
+        cv_rows.extend([{**row, "round": spec["round"]} for row in
+            evaluate(d, scores, spec["id"], year, "rolling_validation")])
+        prediction_rows.append(pd.DataFrame({"row": d.index, "year": year,
+                                             "model": spec["id"], "score": scores}))
+        effective = train & (~p.contacted if spec.get("untreated") else True)
+        attempt_rows.append({"year": year, "model": spec["id"], "round": spec["round"],
+            "training_rows": int(effective.sum()),
+            "training_events": int(p.loc[effective, "y2k"].sum()),
+            "status": "identical reference reused" if reused else "fitted",
+            "specification": json.dumps(spec)})
+        # This makes completion/failures reviewable
+        pd.DataFrame(attempt_rows).to_csv(OUT / "attempt_log.csv", index=False)
+        progress("cross_validation", year=year, model=spec["id"], completed=len(attempt_rows))
+
+cv = pd.DataFrame(cv_rows)
+oof_predictions = pd.concat(prediction_rows, ignore_index=True)
+cv.to_csv(OUT / "cv_by_fold.csv", index=False)
+oof_predictions.to_csv(OUT / "rolling_predictions.csv", index=False)
+summary = (cv[cv.scope.eq("untreated")].groupby(["round", "model"])
+           [["AP", "precision_125", "precision_500", "precision_1000", "recall_1000"]].mean()
+           .reset_index())
+summary.to_csv(OUT / "candidate_summary.csv", index=False)
+show_table(summary.rename(columns={"AP": "Average precision"}),
+           percent=["precision_125", "precision_500", "precision_1000", "recall_1000"])
+```
+
+## Select before evaluating the later year
+
+The original forest model is the most likely to win. When ties happen they prefer the earlier round, so matching reference does not actually count as an improvement happening. After, I recorded the selection then calculated the final year's results.
+
+```{python}
+#| label: select-model
+eligible_ids = [spec["id"] for spec in specs if spec.get("target", "y2k") == "y2k"]
+selection = (summary[summary.model.isin(eligible_ids)]
+    .sort_values(["precision_1000", "AP", "round", "model"],
+                 ascending=[False, False, True, True]))
+selected_id = selection.iloc[0].model
+selected_spec = spec_by_id[selected_id]
+(OUT / "selection_frozen.json").write_text(json.dumps({
+    "selected_model": selected_id, "specification": selected_spec,
+    "criterion": "mean untreated precision@1000, then mean AP",
+    "validation_score_years": [2022, 2023, 2024],
+    "later_year_status": "already inspected; exploratory stress check"}, indent=2))
+selected_cv = summary[summary.model.eq(selected_id)].iloc[0]
+rule_cv = summary[summary.model.eq("Giving rule")].iloc[0]
+display(Markdown(f"**Selected model: {selected_id}.** Mean validation precision@1,000 "
+    f"is **{selected_cv.precision_1000:.2%}**, versus **{rule_cv.precision_1000:.2%}** "
+    "for the giving rule. A higher average precision or a better small list alone "
+    "does not override the chosen 1,000-name criterion."))
+```
+
+# Model Performance
+
+## Training fit and later-year results
+
+The training performance is showing it's optimistic. The pooled training capacity metrics actually describe a single list across several years while annual training rows are exported separately.
+
+This is non-contacted, which is a combination of random officer holdouts, plus the non-selected donors. Not a fully random population. Good all donor results can be partly due to historical cultivation impacts.
+
+```{python}
+#| label: evaluate-selected-model
+# Refit only the selected primary model no final-year outcomes enter fitting.
+train = p.t.le(2024)
+all_scores, fitted_model = run_fit(selected_spec, train, pd.Series(True, index=p.index))
+p["model_score"] = all_scores
+final_rows = []
+for phase, base in [("Training FY2021–24", train), ("Later year FY2025→26", p.t.eq(2025))]:
+    for scope, mask in [("all", base), ("untreated", base & ~p.contacted)]:
+        for name, scores, probability in [(selected_id, p.loc[mask, "model_score"], True),
+                                         ("Giving rule", p.loc[mask, "g_t"], False)]:
+            final_rows.append({"phase": phase, "scope": scope, "model": name,
+                **metrics(p.loc[mask, "y2k"], scores, prob=probability)})
+final = pd.DataFrame(final_rows)
+final.to_csv(OUT / "final_metrics.csv", index=False)
+annual_rows = []
+for year in [2021, 2022, 2023, 2024]:
+    for scope, mask in [("all", p.t.eq(year)), ("untreated", p.t.eq(year) & ~p.contacted)]:
+        annual_rows.append({"year": year, "scope": scope,
+                           **metrics(p.loc[mask, "y2k"], p.loc[mask, "model_score"])})
+pd.DataFrame(annual_rows).to_csv(OUT / "annual_training_metrics.csv", index=False)
+show_table(final[["phase", "scope", "model", "n", "events", "AP", "roc_auc",
+                  "precision_1000", "recall_1000"]],
+           percent=["precision_1000", "recall_1000"])
+
+later = final[(final.phase.str.startswith("Later")) & final.scope.eq("untreated")]
+model_later = later[later.model.eq(selected_id)].iloc[0]
+rule_later = later[later.model.eq("Giving rule")].iloc[0]
+display(Markdown(f"Among **{int(model_later.n):,} donors not contacted**, the model "
+    f"captured **{model_later.hits_1000:g} of {int(model_later.events)} upgrades** "
+    f"in 1,000 names, versus **{rule_later.hits_1000:g}** for the giving rule. "
+    f"Its precision was **{model_later.precision_1000:.2%}** and recall was "
+    f"**{model_later.recall_1000:.1%}**. Sparse events make small differences uncertain."))
+progress("selected_model_evaluated", selected=selected_id)
+```
+
+```{python}
+#| label: benchmark-figure
+fig, axes = plt.subplots(1, 2, figsize=(9, 3.4))
+for ax, title, values in [
+    (axes[0], "Rolling validation", [rule_cv.precision_1000, selected_cv.precision_1000]),
+    (axes[1], "Later-year stress check", [rule_later.precision_1000, model_later.precision_1000])]:
+    bars = ax.barh(["Giving rule", "Selected model"], np.array(values) * 100,
+                   color=["#9eabb6", "#146c72"])
+    ax.invert_yaxis()
+    ax.set_title(title)
+    ax.set_xlabel("Precision in the top 1,000 (%)")
+    ax.set_xlim(0, max(.6, max(values) * 125))
+    for bar, value in zip(bars, values):
+        ax.text(value * 100 + .012, bar.get_y() + bar.get_height()/2,
+                f"{value:.2%}", va="center")
+fig.suptitle("Donors not contacted: compare the same population and list size")
+fig.tight_layout()
+fig.savefig(OUT / "benchmark_comparison.png", dpi=160, bbox_inches="tight")
+plt.show()
+```
+
+## Complete selected-model metrics
+
+The tables include the capacity list confusion counts and F1, as well as the default 0.5-cutoff metrics. A pooled training list spans across several years, so I compare annual training results or validation when assessing annual capacity.
+
+```{python}
+#| label: complete-performance-tables
+best = final[final.model.eq(selected_id)].copy()
+best["cohort"] = best.phase + " / " + best.scope
+best = best.set_index("cohort")
+ranking_columns = ["n", "events", "prevalence", "AP", "roc_auc", "brier", "log_loss", "mean_prediction"]
+capacity_columns = [f"{metric}_{k}" for k in [125, 500, 1000]
+                    for metric in ["hits", "precision", "recall", "lift", "fp", "fn", "tn", "f1"]]
+cutoff_columns = ["tp", "fp", "fn", "tn", "accuracy", "precision_05", "recall_05", "f1_05"]
+for title, columns in [("Ranking and probability measures", ranking_columns),
+                       ("Performance at each review capacity", capacity_columns),
+                       ("Classification at the 0.5 cutoff", cutoff_columns)]:
+    display(Markdown("### " + title))
+    # Transpose to show all metrics without very wide or truncated output.
+    display(best[columns].T.round(6))
+```
+
+## Uncertainty, list size and unseen households
+
+The household bootstrap below compares the two fixed rankings on the same later year donors in the list, it measures the sampling variation that's in this cohort.
+
+I also checked fixed list sizes after seeing the later year's results.
+
+```{python}
+#| label: uncertainty-and-households
+u = p[p.t.eq(2025) & ~p.contacted].copy()
+groups = u.groupby("household").indices
+households = list(groups)
+rng = np.random.default_rng(SEED)
+bootstrap_differences = []
+for _ in range(300):
+    indices = np.concatenate([groups[g] for g in rng.choice(households, len(households), replace=True)])
+    sample = u.iloc[indices]
+    bootstrap_differences.append((hits(sample.y2k, sample.model_score, 1000)
+                                 - hits(sample.y2k, sample.g_t, 1000)) / 1000)
+ci = np.quantile(bootstrap_differences, [.025, .975])
+display(Markdown(f"The paired-household 95% interval for the precision@1,000 difference "
+    f"is **{100*ci[0]:.2f} to {100*ci[1]:.2f} percentage points**. "
+    + ("It includes zero; an improvement is not established by this comparison."
+       if ci[0] <= 0 <= ci[1] else "This retrospective interval does not establish future or causal superiority.")))
+
+household_train = p.t.le(2024) & ~p.group_test
+household_test = p.t.eq(2025) & p.group_test
+assert set(p.loc[household_train, "household"]).isdisjoint(p.loc[household_test, "household"])
+household_scores, _ = run_fit(selected_spec, household_train, household_test)
+household_results = pd.DataFrame(evaluate(p.loc[household_test], household_scores,
+                                          selected_id, 2025, "unseen_households"))
+household_results.to_csv(OUT / "unseen_households.csv", index=False)
+show_table(household_results[household_results.scope.isin(["all", "untreated"])][
+    ["scope", "n", "events", "AP", "precision_1000", "recall_1000"]],
+    percent=["precision_1000", "recall_1000"])
+
+capacity_rows = []
+for phase, data in [("Rolling validation", oof_predictions[oof_predictions.model.eq(selected_id)]),
+                     ("Later year", pd.DataFrame({"row": u.index, "year": 2025, "score": u.model_score}))]:
+    for year, group in data.groupby("year"):
+        group = group.set_index("row")
+        group = group.loc[p.loc[group.index].contacted.eq(False)]
+        truth = p.loc[group.index, "y2k"]
+        for k in [25, 50, 100, 125, 250, 500, 750, 1000]:
+            count = hits(truth, group.score, k)
+            capacity_rows.append({"phase": phase, "year": year, "k": k, "hits": count,
+                                  "precision": count / min(k, len(group))})
+capacity = pd.DataFrame(capacity_rows)
+capacity.to_csv(OUT / "capacity_curve.csv", index=False)
+fig, ax = plt.subplots(figsize=(8, 4))
+for year, group in capacity.groupby("year"):
+    ax.plot(group.k, group.hits, marker="o", label=f"FY{year} score")
+ax.set(xlabel="Global review list size", ylabel="Expected observed upgrades captured",
+       title="Where the selected model's signal is concentrated (not contacted)")
+ax.legend()
+fig.tight_layout()
+fig.savefig(OUT / "capacity_curve.png", dpi=160)
+plt.show()
+progress("robustness_checks_complete")
+```
+
+## Business validation
+
+The lists keep an outcome independent sample of the officer names. Donors that had a prior modern major year may need reactivation instead of a first-time progression conversation. Legacy household dollars cannot actually prove that someone that does not have a prior modern major year has never given at that level.
+
+```{python}
+#| label: business-check-functions
+def allocate(d,score,k,officer_slots):
+    """Descriptive equal-k hybrid. The random officer subsampling uses fixed random priority.
+    """
+    order=d.assign(score=score).sort_values(['score','cid'],ascending=[False,True]).index
+    selected=d[d.selected].sort_values(['officer_priority','cid']).index[:officer_slots]
+    topup=order[~order.isin(selected)][:max(0,k-len(selected))]
+    return selected.append(topup)[:k]
+
+def policy_diagnostics(p,score,name,phase,year):
+    d=p.copy(); d['score']=np.asarray(score)
+    # Fixed deterministic ordering is independent of outcomes, unlike oracle replacement.
+    d['officer_priority']=d.cid.map(lambda s:int(hashlib.sha256((s+str(SEED)).encode()).hexdigest()[:8],16))
+    rows=[]; k=min(1000,len(d)); officer=d.index[d.selected]
+    top=d.sort_values(['score','cid'],ascending=[False,True]).index[:k]
+    for label,ix in [('Officer historical list',officer),('Model-only list',top),
+                     ('Hybrid 750 officer + 250 model',allocate(d,score,k,750)),
+                     ('Hybrid 500 officer + 500 model',allocate(d,score,k,500))]:
+        v=d.loc[ix]; untouched=v[~v.contacted]
+        overlap=int(v.selected.sum())
+        rows.append(dict(model=name,phase=phase,year=year,policy=label,n=len(v),
+            observed_hits=int(v.y2k.sum()),observed_precision=v.y2k.mean(),
+            officer_overlap=overlap,model_only_names=int((~v.selected).sum()),
+            model_only_observed_hits=int(v.loc[~v.selected,'y2k'].sum()),
+            untreated_n=len(untouched),untreated_observed_hits=int(untouched.y2k.sum())))
+    for label,mask in [('Model and officer',d.index.isin(top)&d.selected),
+                       ('Model only',d.index.isin(top)&~d.selected),
+                       ('Officer only',~d.index.isin(top)&d.selected),
+                       ('Neither',~d.index.isin(top)&~d.selected)]:
+        v=d.loc[mask]
+        rows.append(dict(model=name,phase=phase,year=year,policy=label,n=len(v),
+            observed_hits=int(v.y2k.sum()),observed_precision=v.y2k.mean() if len(v) else np.nan,
+            officer_overlap=int(v.selected.sum()),model_only_names=int((~v.selected).sum()),
+            model_only_observed_hits=int(v.loc[~v.selected,'y2k'].sum()),
+            untreated_n=int((~v.contacted).sum()),untreated_observed_hits=int(v.loc[~v.contacted,'y2k'].sum())))
+    return rows
+
+def treatment_diagnostics(p):
+    """Simple ITT-style descriptive risk differences within selected randomized records.
+
+    Current records denote assigned contact, not measured adherence. Selection-year
+    features may overlap treatment timing: subgroup estimates are exploratory, not CATE.
+    """
+    rows=[]
+    for period,mask in [('development_FY22_24',p.t.between(2022,2024)),('exploratory_FY25',p.t.eq(2025))]:
+        s=p.loc[mask & p.selected & (p.contacted|p.holdout)].copy()
+        for group,g in [('All selectees',s),('Former major',s[s.prior_max.fillna(0).ge(1200)]),
+                        ('No prior major',s[s.prior_max.fillna(0).lt(1200)]),
+                        ('Giving below600',s[s.g_t.lt(600)]),('Giving600plus',s[s.g_t.ge(600)])]:
+            treated=g[g.contacted]; hold=g[g.holdout]
+            if not len(treated) or not len(hold): continue
+            # Newcombe interval for two independent proportions using Wilson components.
+            def wilson(y,n):
+                z=norm.ppf(.975); r=y/n; den=1+z*z/n
+                mid=(r+z*z/(2*n))/den
+                half=z*np.sqrt(r*(1-r)/n+z*z/(4*n*n))/den
+                return mid-half,mid+half
+            a,c=int(treated.y2k.sum()),int(hold.y2k.sum())
+            pt,pc=a/len(treated),c/len(hold); lt,ut=wilson(a,len(treated)); lc,uc=wilson(c,len(hold))
+            rd=pt-pc
+            rows.append(dict(period=period,group=group,contact_n=len(treated),contact_events=a,
+                holdout_n=len(hold),holdout_events=c,contact_rate=pt,holdout_rate=pc,risk_difference=rd,
+                ci_lower=rd-np.sqrt((pt-lt)**2+(uc-pc)**2),
+                ci_upper=rd+np.sqrt((ut-pt)**2+(pc-lc)**2)))
+    return pd.DataFrame(rows)
+```
+
+```{python}
+#| label: business-validation
+test = p[p.t.eq(2025)].copy()
+policy = pd.DataFrame(policy_diagnostics(test, test.model_score, selected_id, "later_year", 2025))
+policy.to_csv(OUT / "officer_policy_comparisons.csv", index=False)
+show_table(policy[policy.policy.isin(["Officer historical list", "Model-only list",
+    "Hybrid 750 officer + 250 model", "Hybrid 500 officer + 500 model"])][
+    ["policy", "n", "observed_hits", "model_only_names", "model_only_observed_hits"]])
+
+subgroups = pd.DataFrame(evaluate(test, test.model_score, selected_id, 2025, "later_year"))
+subgroups.to_csv(OUT / "subgroup_metrics.csv", index=False)
+show_table(subgroups[subgroups.scope.isin(["reactivation", "first_progression", "not_selected"])][
+    ["scope", "n", "events", "AP", "hits_1000", "precision_1000"]], percent=["precision_1000"])
+
+contact = treatment_diagnostics(p)
+contact.to_csv(OUT / "contact_effect_diagnostics.csv", index=False)
+show_table(contact[contact.group.eq("All selectees")][["period", "contact_n", "contact_events",
+    "holdout_n", "holdout_events", "contact_rate", "holdout_rate", "risk_difference", "ci_lower", "ci_upper"]],
+    percent=["contact_rate", "holdout_rate", "risk_difference", "ci_lower", "ci_upper"])
+
+# Calibrate using earlier out-of-fold scores only; do not select on final-year calibration.
+oof = oof_predictions[oof_predictions.model.eq(selected_id)].set_index("row")
+transform = lambda values: logit(np.clip(np.asarray(values), 1e-6, 1-1e-6)).reshape(-1, 1)
+calibrator = LogisticRegression(C=1, random_state=SEED, max_iter=1000).fit(
+    transform(oof.score), p.loc[oof.index, "y2k"])
+calibrated = calibrator.predict_proba(transform(test.model_score))[:, 1]
+calibration_rows = []
+for method, scores in [("Raw scores", test.model_score.to_numpy()), ("OOF sigmoid", calibrated)]:
+    for scope, mask in [("all", np.ones(len(test), dtype=bool)), ("untreated", ~test.contacted.to_numpy())]:
+        calibration_rows.append({"method": method, "scope": scope,
+            **metrics(test.y2k.to_numpy()[mask], scores[mask])})
+calibration = pd.DataFrame(calibration_rows)
+calibration.to_csv(OUT / "calibration_metrics.csv", index=False)
+show_table(calibration[["method", "scope", "brier", "log_loss", "mean_prediction", "prevalence"]],
+           percent=["mean_prediction", "prevalence"], digits=6)
+```
+
+The contact-rate intervals are approximate as they treat records as independent. Also some score-year features may already reflect contact so subgroup contact contrasts can't find individual treatment effects. It's possible that with more calibration it could improve probability error without needing to fix the review list, but I didn't find that result.
+
+## Results
+
+- Best model at annual capacity: R1 | Forest leaf=200. Mean validation precision at1,000 was 0.43%, versus 0.35% for the giving rule. That is about 0.84 additional observed upgrades per validation-year list.
+- The later-year gain was small: the model captured 5 of 8 upgrades among donors not contacted, versus 4 for the rule. The uncertainty and small event count don't suggest that improvement was influenced.
+- Smaller lists can favor different methods: R2 | Behavior boosting reached mean validation precision at 125 of 2.40%, versus 1.91% for the rule.
+- Reactivation is a distinct opportunity: 125 eligible records with a prior modern major year produced 21 later-year upgrades.
+- The model can supplement officer review: its top 1,000 included 668 names outside the historical officer list, including the 2 observed upgrades.
+
+### Run record
+
+```{python}
+#| label: save-run-record
+# Export a retrospective synthetic audit list, not an operational outreach file.
+test.sort_values(["model_score", "cid"], ascending=[False, True]).head(1000)[
+    ["cid", "household", "model_score", "g_t", "prior_max", "y2k", "selected", "contacted"]
+    ].to_csv(OUT / "synthetic_retrospective_top1000.csv", index=False)
+joblib.dump({"model": fitted_model, "specification": selected_spec,
+             "features": list(sets[selected_spec["features"]].columns)}, OUT / "selected_model.joblib")
+source_records = [{"file": name, "bytes": (TABLE_DIR/name).stat().st_size}
+                  for name in FILES]
+record = {"run_id": run_id, "seed": SEED, "selected_model": selected_id,
+          "python": platform.python_version(), "numpy": np.__version__, "pandas": pd.__version__,
+          "sklearn": sklearn.__version__, "duckdb": duckdb.__version__, "scipy": scipy.__version__,
+          "canonical_row_order": ["cid", "t"], "source_files": source_records,
+          "bootstrap_precision_difference_ci": ci.tolist(),
+          "later_year_status": "previously inspected; exploratory", "completed": True}
+(OUT / "run_record.json").write_text(json.dumps(record, indent=2))
+(OUT.parent / "latest_run.json").write_text(json.dumps({"run_id": run_id, "path": str(OUT)}, indent=2))
+assert not p.duplicated(["cid", "t"]).any()
+assert len(attempt_rows) == 66
+assert len(final) == 8
+assert len(pd.read_csv(OUT / "synthetic_retrospective_top1000.csv")) == 1000
+progress("complete", selected_model=selected_id, run_id=run_id)
+display(Markdown(f"Completed run: `{run_id}`. Results saved in "
+                 f"`modeling/final/executions/{run_id}/`. "
+                 "The attempt log retains every candidate/fold, including reused identical references."))
+```
+
+## AI Note
+
+I used Codex and Claude Code to write the code for the models. I used ChatGPT for planning and thinking out the process. I ususally had either claude or codex to validate the other's results when I wanted to ensure it was accurate.

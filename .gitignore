@@ -1,0 +1,12 @@
+# Keep the portfolio limited to the reviewed files.
+/*
+!/.gitignore
+!/README.md
+!/pbs_eda_chance-hansen.qmd
+!/modeling_final_chance-hansen.qmd
+!/requirements.txt
+!/reports/
+/reports/*
+!/reports/pbs-eda.html
+!/reports/donor-ranking.html
+!/reports/giving-by-band.png

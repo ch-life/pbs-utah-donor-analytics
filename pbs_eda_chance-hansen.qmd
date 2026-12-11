@@ -1,0 +1,1357 @@
+---
+title: "PBS Utah Higher-Value Donor Prospect EDA"
+author: "Chance Hansen"
+subtitle: "Identifying non-major donors who may move to higher annual giving levels"
+format:
+  html:
+    embed-resources: true
+    toc: true
+    toc-depth: 3
+    code-fold: true
+    code-summary: "Show code"
+    df-print: paged
+    theme: cosmo
+execute:
+  echo: true
+  warning: false
+  message: false
+  error: false
+fig-width: 9
+fig-height: 5.5
+fig-align: center
+---
+
+# Introduction and Business Question
+
+PBS Utah's Major Gifts team cannot investigate every member who might become a higher-value donor. The business problem is therefore one of prioritization: which current non-major donors should fundraisers review first? The ranking should identify donors with a higher chance of reaching the next giving tier and show the history behind each recommendation. It supports fundraiser judgment; it does not automate outreach or claim that contact causes a gift.
+
+This notebook tests that idea using past fiscal years. At the end of each year from FY2021 through FY2025, it identifies people who gave more than $0 but less than PBS Utah's $1,200 major-donor threshold. The main outcome is whether each person gives at least $2,000 in the next fiscal year. The analysis also counts $5,000 and $10,000 outcomes to see whether those tiers have enough examples for separate models. It examines a three-year outcome only when three complete future years are available.
+
+Each row represents a **person at the end of a fiscal year**. Recognized giving combines positive direct payments linked to that person with positive soft credits after exact duplicates are removed. Organization records and payments that cannot be linked to a constituent are excluded. Because the same person can appear in several years, the data cannot be split randomly by row. Models must be tested on later years, and spouses must stay in the same group if a year is split further.
+
+Possible predictors include how much, how recently, and how often a person gave; whether giving increased or decreased; past major-donor status; recurring payments; and selected legacy, campaign, and Passport history. Campaign response fields are excluded because they are calculated from payments. Cultivation and portfolio fields are also excluded because they record staff choices and contact. Current snapshot fields, identifiers, geography, gender, and undated administrative categories are not used in the baseline model.
+
+All records are synthetic. This EDA can show whether the proposed workflow makes sense, but it cannot estimate how well a model will perform on real donors. Legacy gifts remain at the household level. A missing Passport record may mean no linked account, no consent, or no observed viewing, so missing Passport history is treated as unavailable rather than as zero engagement.
+
+## Why the original target changed
+
+The notebook originally asked whether an eligible constituent would make any gift in FY2026. That outcome occurred for 21.3% of the group and mainly reflected renewal and acquisition behavior. It did not answer the approved question: which current non-major donors are likely to move to higher giving levels?
+
+## Focus of this investigation
+
+The revised target creates a much harder problem. The eligible pool is large, but very few donors reach $2,000 in the next year, and even fewer reach the higher tiers. The EDA therefore asks whether the targets are feasible, whether rates change over time, which data are available at each scoring date, and which donor histories may improve the ranking. Analyses that only help predict any future gift are set aside.
+
+# Questions Guiding the EDA
+
+1. Does the synthetic history contain enough next-year $2,000, $5,000, and $10,000 events to support separate prospect-ranking models?
+2. How much does the $2,000 outcome rate change across years, and can the latest year serve as a fair historical test?
+3. Within current donors below $1,200, do current amount and recent giving trajectory distinguish the few donors who cross $2,000 next year?
+4. Does recurring giving add useful information beyond annual amount, payment frequency, and continuity?
+5. Is prior-year Passport engagement observed often enough, and related strongly enough to the target, to improve the model?
+6. Does the availability of campaign, Passport, and legacy data change enough over time to distort the model?
+7. Which fields should be excluded because they repeat other information, were unavailable at the scoring date, raise fairness concerns, or record earlier staff decisions?
+
+# Setup and Reproducible Data Loading
+
+The code below searches only inside the project. It ignores Git LFS pointer files and uses the largest valid local copy of each table. A downloaded copy of the Passport CSV is required because Passport coverage is one of the questions in this EDA.
+
+```{r}
+#| label: setup
+#| output: false
+
+suppressPackageStartupMessages({
+  library(data.table)
+  library(ggplot2)
+  library(scales)
+  library(knitr)
+  library(lubridate)
+})
+
+options(scipen = 999, datatable.print.nrows = 20)
+set.seed(6813)
+
+theme_set(
+  theme_minimal(base_size = 12) +
+    theme(
+      plot.title.position = "plot",
+      plot.title = element_text(face = "bold"),
+      plot.subtitle = element_text(color = "grey35"),
+      panel.grid.minor = element_blank(),
+      legend.position = "bottom"
+    )
+)
+
+project_root <- normalizePath(".", winslash = "/", mustWork = TRUE)
+
+is_lfs_pointer <- function(path) {
+  isTRUE(file.info(path)$size < 250) &&
+    identical(readLines(path, n = 1, warn = FALSE),
+              "version https://git-lfs.github.com/spec/v1")
+}
+
+resolve_table <- function(filename, required = TRUE) {
+  candidates <- list.files(
+    file.path(project_root, "tables"),
+    recursive = TRUE,
+    full.names = TRUE,
+    include.dirs = FALSE
+  )
+  candidates <- candidates[basename(candidates) == filename]
+  valid <- candidates[file.exists(candidates) &
+                        !vapply(candidates, is_lfs_pointer, logical(1))]
+
+  if (length(valid) == 0L) {
+    if (required) stop("No usable local copy of ", filename, " was found.")
+    return(NA_character_)
+  }
+
+  valid[which.max(file.info(valid)$size)]
+}
+
+to_fiscal_year <- function(x) {
+  x <- as.IDate(x)
+  year(x) + as.integer(month(x) >= 7L)
+}
+
+relative_path <- function(path) {
+  ifelse(is.na(path), NA_character_, sub(paste0("^", project_root, "/?"), "", path))
+}
+
+fmt_n <- label_comma(accuracy = 1)
+fmt_pct <- label_percent(accuracy = 0.1)
+fmt_dollar <- label_dollar(accuracy = 1)
+```
+
+```{r}
+#| label: load-small-sources
+#| output: false
+
+paths <- c(
+  constituents = resolve_table("constituents_w_memberships.csv"),
+  payments = resolve_table("unite_payments.csv"),
+  soft_credits = resolve_table("soft_credits.csv"),
+  legacy_payments = resolve_table("team_approach_legacy_payments.csv"),
+  campaign_codes = resolve_table("campaign_codes.csv"),
+  campaign_members = resolve_table("campaign_members.csv"),
+  cultivation = resolve_table("cultivation.csv"),
+  officer_portfolios = resolve_table("officer_portfolios.csv"),
+  passport = resolve_table("passport_viewing.csv")
+)
+
+constituents <- fread(
+  paths[["constituents"]],
+  colClasses = list(character = c("Constituent ID", "Spouse Constituent ID", "Address ZIP")),
+  showProgress = FALSE
+)
+setnames(constituents, names(constituents), make.names(names(constituents)))
+
+campaign_codes <- fread(paths[["campaign_codes"]], showProgress = FALSE)
+cultivation <- fread(paths[["cultivation"]], showProgress = FALSE)
+portfolios <- fread(paths[["officer_portfolios"]], showProgress = FALSE)
+soft_raw <- fread(paths[["soft_credits"]], showProgress = FALSE)
+setnames(soft_raw, names(soft_raw), make.names(names(soft_raw)))
+passport <- fread(paths[["passport"]], showProgress = FALSE)
+
+person_ids <- constituents[
+  Primary.Constituent.Type != "Organization",
+  Constituent.ID
+]
+
+small_source_rows <- c(
+  constituents = nrow(constituents),
+  soft_credits = nrow(soft_raw),
+  campaign_codes = nrow(campaign_codes),
+  passport = nrow(passport),
+  cultivation = nrow(cultivation),
+  officer_portfolios = nrow(portfolios)
+)
+```
+
+The legacy table is checked first and then removed from memory. One household gift can be linked to more than one person, so assigning the full amount to every linked person would count the same gift more than once. The donor-level data therefore record only whether a person has linked legacy history, not the legacy dollar amount.
+
+```{r}
+#| label: inspect-legacy
+#| output: false
+
+legacy <- fread(paths[["legacy_payments"]], showProgress = FALSE)
+legacy_link_cols <- paste0("constituent_id_", 1:7)
+legacy_link_matrix <- as.matrix(legacy[, ..legacy_link_cols])
+legacy_link_count <- rowSums(!is.na(legacy_link_matrix) & legacy_link_matrix != "")
+legacy_ids <- unique(as.vector(legacy_link_matrix))
+legacy_ids <- legacy_ids[!is.na(legacy_ids) & legacy_ids != ""]
+
+legacy_quality <- data.table(
+  rows = nrow(legacy),
+  columns = ncol(legacy),
+  exact_duplicates = sum(duplicated(legacy)),
+  distinct_accounts = uniqueN(legacy$ta_account_id),
+  first_date = min(legacy$gift_date),
+  last_date = max(legacy$gift_date),
+  zero_amounts = sum(legacy$payment_amount == 0, na.rm = TRUE),
+  negative_amounts = sum(legacy$payment_amount < 0, na.rm = TRUE),
+  minimum_amount = min(legacy$payment_amount, na.rm = TRUE),
+  maximum_amount = max(legacy$payment_amount, na.rm = TRUE),
+  rows_without_constituent = sum(legacy_link_count == 0L),
+  maximum_links_per_row = max(legacy_link_count),
+  unmatched_linked_ids = uniqueN(legacy_ids[!legacy_ids %in% constituents$Constituent.ID])
+)
+
+large_source_rows <- c(legacy_payments = nrow(legacy))
+large_source_cols <- c(legacy_payments = ncol(legacy))
+rm(legacy, legacy_link_matrix, legacy_link_count)
+gc(verbose = FALSE)
+```
+
+Payments and soft credits are combined into annual recognized giving for each person. Exact duplicate soft-credit rows are removed, zero-dollar transactions are not counted as gifts, and the documented orphan recipient is excluded.
+
+```{r}
+#| label: construct-giving-history
+#| output: false
+
+payments <- fread(
+  paths[["payments"]],
+  select = c(
+    "donor_id", "credit_date", "payment_amount", "payment_id",
+    "designation_detail_id", "pledge_gift_type", "marketing_code"
+  ),
+  showProgress = FALSE
+)
+payments[, fiscal_year := to_fiscal_year(credit_date)]
+
+payment_quality <- data.table(
+  rows = nrow(payments),
+  columns = length(names(fread(paths[["payments"]], nrows = 0))),
+  duplicate_payment_ids = sum(duplicated(payments$payment_id)),
+  exact_duplicates = sum(duplicated(payments)),
+  zero_amounts = sum(payments$payment_amount == 0, na.rm = TRUE),
+  negative_amounts = sum(payments$payment_amount < 0, na.rm = TRUE),
+  unmatched_donor_ids = uniqueN(
+    payments[!donor_id %in% constituents$Constituent.ID, donor_id]
+  ),
+  minimum_date = min(payments$credit_date),
+  maximum_date = max(payments$credit_date),
+  maximum_amount = max(payments$payment_amount, na.rm = TRUE)
+)
+
+soft <- unique(soft_raw)
+soft[, fiscal_year := to_fiscal_year(Credit.Date)]
+soft_quality <- data.table(
+  raw_rows = nrow(soft_raw),
+  columns = ncol(soft_raw),
+  exact_duplicates = nrow(soft_raw) - nrow(soft),
+  zero_amounts_after_deduplication = sum(soft$Credit.Amount == 0, na.rm = TRUE),
+  negative_amounts = sum(soft$Credit.Amount < 0, na.rm = TRUE),
+  orphan_rows_after_deduplication = sum(soft$Soft.Credit.Constituent.ID == "SYN-ORPHAN"),
+  unmatched_designations = uniqueN(
+    soft[!Designation.Detail.ID %in% payments$designation_detail_id,
+         Designation.Detail.ID]
+  )
+)
+
+payment_year <- payments[
+  payment_amount > 0 & donor_id %in% person_ids,
+  .(
+    direct_amount = sum(payment_amount),
+    direct_payment_count = .N,
+    active_months = uniqueN(format(credit_date, "%Y-%m")),
+    recurring_payment_count = sum(pledge_gift_type == "Recurring"),
+    recurring_amount = sum(payment_amount[pledge_gift_type == "Recurring"])
+  ),
+  by = .(id = donor_id, fiscal_year)
+]
+
+payment_response_keys <- payments[
+  payment_amount > 0 & donor_id %in% person_ids,
+  .(first_payment_date = min(credit_date)),
+  by = .(
+    constituent_id = donor_id,
+    marketing_code,
+    fiscal_year
+  )
+]
+
+soft_year <- soft[
+  Credit.Amount > 0 & Soft.Credit.Constituent.ID %in% person_ids,
+  .(
+    soft_amount = sum(Credit.Amount),
+    soft_credit_count = .N
+  ),
+  by = .(id = Soft.Credit.Constituent.ID, fiscal_year)
+]
+
+giving_year <- merge(
+  payment_year,
+  soft_year,
+  by = c("id", "fiscal_year"),
+  all = TRUE
+)
+
+giving_fill <- c(
+  "direct_amount", "direct_payment_count", "active_months",
+  "recurring_payment_count", "recurring_amount", "soft_amount", "soft_credit_count"
+)
+for (v in giving_fill) set(giving_year, which(is.na(giving_year[[v]])), v, 0)
+giving_year[, credited_amount := direct_amount + soft_amount]
+
+large_source_rows <- c(large_source_rows, payments = nrow(payments))
+large_source_cols <- c(large_source_cols, payments = payment_quality$columns)
+rm(payments, payment_year, soft_year, soft_raw)
+gc(verbose = FALSE)
+```
+
+Campaign history has no documented unique row identifier, and repeated non-response rows are allowed in this release. Those rows cannot be labeled as errors or interpreted as exact contact attempts. The analysis therefore counts distinct fiscal-year and marketing-code combinations.
+
+```{r}
+#| label: construct-campaign-history
+#| output: false
+
+campaigns <- fread(
+  paths[["campaign_members"]],
+  select = c(
+    "constituent_id", "marketing_code", "responded",
+    "responded_date", "campaign_start_date"
+  ),
+  showProgress = FALSE
+)
+campaigns[, fiscal_year := to_fiscal_year(campaign_start_date)]
+campaigns[, campaign_key := paste(fiscal_year, marketing_code, sep = "|")]
+
+campaign_quality <- data.table(
+  rows = nrow(campaigns),
+  columns = length(names(fread(paths[["campaign_members"]], nrows = 0))),
+  exact_duplicates_in_selected_fields = sum(duplicated(campaigns)),
+  unmatched_constituent_ids = uniqueN(
+    campaigns[!constituent_id %in% constituents$Constituent.ID, constituent_id]
+  ),
+  unmatched_marketing_codes = uniqueN(
+    campaigns[!marketing_code %in% campaign_codes[["Marketing Code"]], marketing_code]
+  ),
+  responses_without_date = sum(
+    campaigns$responded %in% TRUE & is.na(campaigns$responded_date)
+  ),
+  nonresponses_with_date = sum(
+    campaigns$responded %in% FALSE & !is.na(campaigns$responded_date)
+  ),
+  response_year_mismatches = sum(
+    campaigns$responded %in% TRUE &
+      to_fiscal_year(campaigns$responded_date) != campaigns$fiscal_year,
+    na.rm = TRUE
+  )
+)
+
+campaign_response_check <- merge(
+  campaigns[responded %in% TRUE],
+  payment_response_keys,
+  by = c("constituent_id", "marketing_code", "fiscal_year"),
+  all.x = TRUE
+)
+campaign_quality[, `:=`(
+  response_rows = nrow(campaign_response_check),
+  responses_matching_same_code_year_payment = campaign_response_check[
+    !is.na(first_payment_date),
+    .N
+  ],
+  responses_equal_first_payment_date = campaign_response_check[
+    !is.na(first_payment_date) & responded_date == first_payment_date,
+    .N
+  ]
+)]
+
+campaign_year <- campaigns[
+  constituent_id %in% person_ids,
+  .(
+    campaign_codes_observed = uniqueN(marketing_code),
+    campaign_rows_observed = .N
+  ),
+  by = .(id = constituent_id, fiscal_year)
+]
+
+# Annual campaign dates do not establish when within a fiscal year an
+# assignment was available. Use only the completed prior fiscal year.
+campaign_features <- copy(campaign_year)
+campaign_features[, score_fy := fiscal_year + 1L]
+campaign_features[, fiscal_year := NULL]
+
+large_source_rows <- c(large_source_rows, campaign_members = nrow(campaigns))
+large_source_cols <- c(large_source_cols, campaign_members = campaign_quality$columns)
+rm(campaigns, campaign_year, campaign_response_check, payment_response_keys)
+gc(verbose = FALSE)
+```
+
+Passport data are available only as annual summaries. The analysis combines valid records into one row per person and year, then uses only the completed year before each score date. The average share watched is weighted by the number of titles in each genre. If a person has no Passport row, the measures remain missing instead of being changed to zero.
+
+```{r}
+#| label: construct-passport-history
+#| output: false
+
+passport_quality <- data.table(
+  rows = nrow(passport),
+  columns = ncol(passport),
+  exact_duplicates = sum(duplicated(passport)),
+  duplicate_grain_keys = sum(duplicated(
+    passport,
+    by = c("constituent_id", "fiscal_year", "genre")
+  )),
+  missing_values = sum(is.na(passport)),
+  unmatched_constituent_ids = uniqueN(
+    passport[!constituent_id %in% constituents$Constituent.ID, constituent_id]
+  ),
+  organization_rows = passport[
+    constituent_id %in% constituents[
+      Primary.Constituent.Type == "Organization",
+      Constituent.ID
+    ],
+    .N
+  ],
+  nonpositive_title_rows = passport[titles_viewed <= 0, .N],
+  invalid_watch_share_rows = passport[
+    mean_percent_watched < 0 | mean_percent_watched > 1,
+    .N
+  ]
+)
+
+passport_year <- passport[
+  constituent_id %in% person_ids,
+  .(
+    passport_titles = sum(titles_viewed),
+    passport_genres = uniqueN(genre),
+    passport_weighted_watch = weighted.mean(
+      mean_percent_watched,
+      w = titles_viewed
+    )
+  ),
+  by = .(id = constituent_id, fiscal_year)
+]
+
+passport_features <- copy(passport_year)
+passport_features[, score_fy := fiscal_year + 1L]
+passport_features[, fiscal_year := NULL]
+```
+
+The analysis first determines who is eligible at the end of year `t`. It adds the outcome from year `t + 1` only afterward. This order prevents future giving from affecting who enters the scoring group.
+
+```{r}
+#| label: analytical-panel
+#| output: false
+
+person_frame <- constituents[
+  Primary.Constituent.Type != "Organization",
+  .(
+    id = Constituent.ID,
+    spouse_id = Spouse.Constituent.ID
+  )
+]
+
+annual_panel <- CJ(id = person_frame$id, fiscal_year = 2021:2026)
+annual_panel <- merge(annual_panel, giving_year, by = c("id", "fiscal_year"), all.x = TRUE)
+
+annual_numeric <- c(
+  "direct_amount", "direct_payment_count", "active_months",
+  "recurring_payment_count", "recurring_amount", "soft_amount",
+  "soft_credit_count", "credited_amount"
+)
+for (v in annual_numeric) set(annual_panel, which(is.na(annual_panel[[v]])), v, 0)
+
+annual_panel <- merge(annual_panel, person_frame, by = "id", all.x = TRUE)
+annual_panel[, household_id := fifelse(
+  !is.na(spouse_id) & spouse_id != "" & spouse_id < id,
+  spouse_id,
+  id
+)]
+
+next_year <- annual_panel[, .(
+  id,
+  score_fy = fiscal_year - 1L,
+  next_year_amount = credited_amount
+)]
+
+score_parts <- vector("list", 5L)
+for (score_year in 2021:2025) {
+  current <- annual_panel[
+    fiscal_year == score_year & credited_amount > 0 & credited_amount < 1200,
+    .(
+      id,
+      household_id,
+      spouse_id,
+      score_fy = fiscal_year,
+      current_amount = credited_amount,
+      current_direct_amount = direct_amount,
+      current_soft_amount = soft_amount,
+      current_gifts = direct_payment_count + soft_credit_count,
+      current_active_months = active_months,
+      current_recurring_payments = recurring_payment_count,
+      current_recurring_amount = recurring_amount
+    )
+  ]
+
+  history <- annual_panel[
+    fiscal_year <= score_year & credited_amount > 0,
+    .(
+      history_amount = sum(credited_amount),
+      history_gifts = sum(direct_payment_count + soft_credit_count),
+      active_giving_years = uniqueN(fiscal_year),
+      prior_soft_credits = sum(soft_credit_count),
+      history_recurring_amount = sum(recurring_amount)
+    ),
+    by = id
+  ]
+
+  previous <- annual_panel[
+    fiscal_year == score_year - 1L,
+    .(id, previous_year_amount = credited_amount)
+  ]
+
+  current <- merge(current, history, by = "id", all.x = TRUE)
+  current <- merge(current, previous, by = "id", all.x = TRUE)
+  score_parts[[score_year - 2020L]] <- current
+}
+
+panel <- rbindlist(score_parts, use.names = TRUE)
+panel <- merge(panel, next_year, by = c("id", "score_fy"), all.x = TRUE)
+panel[is.na(next_year_amount), next_year_amount := 0]
+
+panel[, `:=`(
+  reaches_2000 = next_year_amount >= 2000,
+  reaches_5000 = next_year_amount >= 5000,
+  reaches_10000 = next_year_amount >= 10000,
+  legacy_history = id %in% legacy_ids,
+  recurring_observed = current_recurring_amount > 0,
+  recurring_share = current_recurring_amount / pmax(current_direct_amount, 1)
+)]
+
+panel[, current_amount_band := cut(
+  current_amount,
+  breaks = c(0, 50, 100, 250, 500, 1200),
+  include.lowest = TRUE,
+  right = FALSE,
+  labels = c("$1–49", "$50–99", "$100–249", "$250–499", "$500–1,199")
+)]
+
+panel[, trajectory := fcase(
+  is.na(previous_year_amount), NA_character_,
+  previous_year_amount == 0, "New or reactivated this year",
+  current_amount >= previous_year_amount * 1.25, "Increased at least 25%",
+  current_amount <= previous_year_amount * 0.75, "Decreased at least 25%",
+  default = "Within 25% of prior year"
+)]
+panel[, trajectory := factor(
+  trajectory,
+  levels = c(
+    "New or reactivated this year", "Decreased at least 25%",
+    "Within 25% of prior year", "Increased at least 25%"
+  )
+)]
+
+panel <- merge(panel, campaign_features, by = c("id", "score_fy"), all.x = TRUE)
+panel[, campaign_observed := !is.na(campaign_codes_observed)]
+panel[is.na(campaign_codes_observed), campaign_codes_observed := 0]
+panel[is.na(campaign_rows_observed), campaign_rows_observed := 0]
+
+panel <- merge(panel, passport_features, by = c("id", "score_fy"), all.x = TRUE)
+panel[, passport_observed := !is.na(passport_titles)]
+
+# A currently non-major donor may have crossed the major-donor baseline in an
+# earlier modern fiscal year. Keep that history distinct from first progression.
+panel[, prior_max_amount := NA_real_]
+for (score_year in 2022:2025) {
+  prior_max <- annual_panel[
+    fiscal_year < score_year,
+    .(prior_max_amount = max(credited_amount)),
+    by = id
+  ]
+  panel[score_fy == score_year, prior_max_amount := prior_max[.SD, on = "id", x.prior_max_amount]]
+}
+panel[, previously_at_1200 := prior_max_amount >= 1200]
+
+# The longer horizon is observable only for score years through FY2023.
+panel[, reaches_2000_within_3y := NA]
+for (score_year in 2021:2023) {
+  future_three <- annual_panel[
+    fiscal_year %between% c(score_year + 1L, score_year + 3L),
+    .(future_three_year_max = max(credited_amount)),
+    by = id
+  ]
+  qualifying_ids <- future_three[future_three_year_max >= 2000, id]
+  panel[score_fy == score_year, reaches_2000_within_3y := id %in% qualifying_ids]
+}
+
+rm(
+  giving_year, score_parts, current, history, previous, next_year,
+  campaign_features, passport_features, passport_year, prior_max
+)
+gc(verbose = FALSE)
+```
+
+# Data Used in the Analysis
+
+## Source inventory
+
+```{r}
+#| label: tbl-source-inventory
+#| tbl-cap: "Available source tables and their analytical roles"
+
+source_inventory <- data.table(
+  file = c(
+    "constituents_w_memberships.csv", "unite_payments.csv", "soft_credits.csv",
+    "team_approach_legacy_payments.csv", "campaign_codes.csv",
+    "campaign_members.csv", "passport_viewing.csv", "cultivation.csv",
+    "officer_portfolios.csv"
+  ),
+  rows = c(
+    small_source_rows[["constituents"]],
+    large_source_rows[["payments"]],
+    small_source_rows[["soft_credits"]],
+    large_source_rows[["legacy_payments"]],
+    small_source_rows[["campaign_codes"]],
+    large_source_rows[["campaign_members"]],
+    small_source_rows[["passport"]],
+    small_source_rows[["cultivation"]],
+    small_source_rows[["officer_portfolios"]]
+  ),
+  columns = c(
+    ncol(constituents), large_source_cols[["payments"]], soft_quality$columns,
+    large_source_cols[["legacy_payments"]], ncol(campaign_codes),
+    large_source_cols[["campaign_members"]], ncol(passport),
+    ncol(cultivation), ncol(portfolios)
+  ),
+  one_row_per = c(
+    "Constituent", "Payment", "Soft credit", "Legacy household gift/payment row",
+    "Marketing code", "Campaign assignment/response row", "Documented constituent-year-genre",
+    "Donor-year assignment", "Officer portfolio"
+  ),
+  role = c(
+    "Master person list and household links", "Modern direct giving", "Modern recognized giving",
+    "Pre-FY2021 history flag only", "Campaign metadata and link validation",
+    "Past campaign assignment", "Optional past engagement data",
+    "Staff selection and contact records", "Portfolio information"
+  )
+)
+
+source_inventory[, rows := comma(rows)]
+source_inventory[, columns := as.character(columns)]
+kable(source_inventory, align = c("l", "r", "r", "l", "l"))
+```
+
+The constituent table provides the master list of people. The modeling data then contain one row for each eligible person and score year, followed into the next year. The same person can contribute rows from several years. This creates more examples of the rare outcome, but it also requires testing on later years and keeping household members together instead of splitting rows randomly.
+
+## Analytical variables
+
+```{r}
+#| label: tbl-variable-roles
+#| tbl-cap: "Key variables in the donor-level analytical panel"
+
+variable_roles <- data.table(
+  role = c(
+    "Grouping fields", "Eligibility", "Primary target", "Feasibility targets",
+    "Current giving", "Giving trajectory", "Recurring behavior",
+    "Historical giving", "Prior major-donor history", "Passport measures", "Campaign exposure",
+    "Legacy history", "Excluded fields"
+  ),
+  variables = c(
+    "id; household_id; score_fy",
+    "0 < current_amount < $1,200",
+    "reaches_2000",
+    "reaches_5000; reaches_10000; reaches_2000_within_3y",
+    "current_amount; current_gifts; current_active_months",
+    "previous_year_amount; trajectory",
+    "current_recurring_amount; current_recurring_payments; recurring_share",
+    "history_amount; history_gifts; active_giving_years; prior_soft_credits",
+    "prior_max_amount; previously_at_1200",
+    "passport_observed; passport_titles; passport_genres; passport_weighted_watch",
+    "campaign_observed; campaign_codes_observed",
+    "legacy_history",
+    "Response fields; snapshots; demographics; cultivation; raw identifiers"
+  ),
+  modeling_note = c(
+    "Do not use as predictors; use to organize time and household-safe testing",
+    "Current non-major donors at each June 30 score date",
+    "Next fiscal year recognized giving of at least $2,000",
+    "Count outcomes before considering separate models",
+    "Known at the score date; allow the relationship to bend",
+    "Separates new/reactivated, increasing, stable, and decreasing histories",
+    "Realized annual payments; the release lacks a separate commitment schedule",
+    "Overlapping measures; use a small set or a penalized model",
+    "Separates former major donors from first-time progression prospects",
+    "Use completed prior year only; missing means unavailable, not zero",
+    "Use completed prior year only; exclude payment-derived response fields",
+    "Yes-or-no link only because household dollars cannot be assigned safely",
+    "Future information, fairness, transferability, or staff-action concerns"
+  )
+)
+
+kable(variable_roles, align = c("l", "l", "l"))
+```
+
+```{r}
+#| label: tbl-panel-dimensions
+#| tbl-cap: "Analytical panel dimensions and target definition"
+
+panel_description <- data.table(
+  item = c(
+    "Observations", "Variables", "Unit", "Population", "Score years",
+    "Primary outcome", "Validation structure"
+  ),
+  value = c(
+    comma(nrow(panel)),
+    comma(ncol(panel)),
+    "One person at one fiscal-year score date",
+    "Positive recognized giving below $1,200 in the score year",
+    "FY2021–FY2025, each scored after June 30",
+    "At least $2,000 recognized giving in the next fiscal year",
+    "Train on earlier years and test on later years"
+  )
+)
+kable(panel_description, align = c("l", "l"))
+```
+
+# Data Quality and Missing Data
+
+## Missingness and low-information fields
+
+```{r}
+#| label: tbl-constituent-missingness
+#| tbl-cap: "Missingness and timing decisions for fields considered during audit"
+
+missing_count <- function(x) {
+  if (is.character(x)) sum(is.na(x) | trimws(x) == "") else sum(is.na(x))
+}
+
+review_fields <- c(
+  "Address.City", "Address.State", "Age", "Gender", "Spouse.Constituent.ID",
+  "Marital.Status", "UofU.Degree.Count", "UofU.Degree.Info",
+  "Latest.UofU.Degree.Year", "UofU.Employment.Status",
+  "Major.Donor.Class.PBS.Utah", "Sustainer.PBS.Utah"
+)
+
+constituent_missing <- data.table(
+  variable = review_fields,
+  missing = vapply(constituents[, ..review_fields], missing_count, integer(1))
+)
+constituent_missing[, percent_missing := missing / nrow(constituents)]
+constituent_missing[, decision := fcase(
+  variable == "Spouse.Constituent.ID",
+  "Use only to group households; missing does not mean unmarried",
+  variable %in% c("Age", "Major.Donor.Class.PBS.Utah", "Sustainer.PBS.Utah"),
+  "Exclude: end-of-extract snapshot leaks into earlier score years",
+  variable %in% c("Address.City", "Address.State", "Gender", "Marital.Status"),
+  "Exclude from baseline: fairness, transferability, or no historical date",
+  default = "Exclude: empty, sparse, or unrelated to the approved decision"
+)]
+
+constituent_missing[, `:=`(
+  missing = comma(missing),
+  percent_missing = percent(percent_missing, accuracy = 0.1)
+)]
+kable(constituent_missing, align = c("l", "r", "r", "l"))
+```
+
+Degree detail, latest degree year, and employment status contain no useful variation. Other demographic and administrative fields are not needed for the approved question and often have no date showing when they became valid. They are excluded rather than filled in. Spouse ID is the exception: it is used only to keep partners together during model testing and to avoid placing both partners on an outreach list.
+
+Zeros created from transaction history have a clear meaning. For example, a previous-year amount of zero means the payment data contain no qualifying gift for that person and year. Passport is different: a missing row may reflect account linkage or consent, not a lack of viewing. Unobserved Passport measures therefore remain `NA` and are paired with a separate `passport_observed` flag.
+
+```{r}
+#| label: fig-feature-coverage
+#| fig-cap: "Availability of optional historical sources in each scoring group"
+
+feature_coverage <- panel[, .(
+  eligible_donors = .N,
+  legacy_coverage = mean(legacy_history),
+  passport_coverage = mean(passport_observed),
+  campaign_coverage = mean(campaign_observed)
+), by = score_fy]
+
+coverage_long <- melt(
+  feature_coverage,
+  id.vars = c("score_fy", "eligible_donors"),
+  variable.name = "source",
+  value.name = "coverage"
+)
+coverage_long[, source := factor(
+  source,
+  levels = c("legacy_coverage", "passport_coverage", "campaign_coverage"),
+  labels = c("Linked legacy history", "Prior-FY Passport observed", "Prior-FY campaign observed")
+)]
+
+ggplot(coverage_long, aes(x = score_fy, y = coverage, color = source)) +
+  geom_line(linewidth = 0.9) +
+  geom_point(size = 2.3) +
+  scale_x_continuous(breaks = 2021:2025) +
+  scale_y_continuous(labels = label_percent(), limits = c(0, 1)) +
+  scale_color_manual(values = c("#4472C4", "#2A9D8F", "#D99B45")) +
+  labs(
+    title = "Optional data coverage changes across score years",
+    subtitle = "Passport and campaign measures use only the completed prior fiscal year",
+    x = "Score fiscal year",
+    y = "Eligible donors with available data",
+    color = NULL
+  )
+```
+
+The FY2021 group has no prior-year Passport or campaign data because both sources begin in FY2021. In later years, Passport is available for about two-fifths of eligible donors, while campaign coverage grows over time. Replacing missing Passport history with zero would mix up engagement with data availability. FY2021 is therefore useful only for a giving-history sensitivity check, not for training a model that includes Passport and campaign features.
+
+## Keys, duplicates, ranges, and link integrity
+
+```{r}
+#| label: tbl-quality-findings
+#| tbl-cap: "Material source-quality findings and analytical treatment"
+
+spouse_links <- constituents[
+  !is.na(Spouse.Constituent.ID) & Spouse.Constituent.ID != "",
+  .(id = Constituent.ID, spouse = Spouse.Constituent.ID)
+]
+reverse_spouse_links <- spouse_links[, .(id = spouse, spouse = id)]
+
+quality_findings <- data.table(
+  check = c(
+    "Constituent ID duplicates",
+    "Reciprocal spouse links",
+    "Organization records",
+    "Payment ID duplicates / negative payments / zero payments",
+    "Unmatched payment donor IDs",
+    "Exact duplicate soft-credit rows",
+    "Soft-credit orphan rows after de-duplication",
+    "Legacy exact duplicates / rows without a constituent link",
+    "Legacy account IDs",
+    "Campaign link/date errors",
+    "Campaign duplicate-looking rows",
+    "Passport engagement"
+  ),
+  result = c(
+    comma(sum(duplicated(constituents$Constituent.ID))),
+    paste0(
+      comma(nrow(spouse_links) - spouse_links[!reverse_spouse_links,
+                                             on = .(id, spouse), .N]),
+      " of ", comma(nrow(spouse_links)), " reciprocal"
+    ),
+    comma(constituents[Primary.Constituent.Type == "Organization", .N]),
+    paste0(
+      comma(payment_quality$duplicate_payment_ids), " / ",
+      comma(payment_quality$negative_amounts), " / ",
+      comma(payment_quality$zero_amounts)
+    ),
+    comma(payment_quality$unmatched_donor_ids),
+    comma(soft_quality$exact_duplicates),
+    comma(soft_quality$orphan_rows_after_deduplication),
+    paste0(
+      comma(legacy_quality$exact_duplicates), " / ",
+      comma(legacy_quality$rows_without_constituent)
+    ),
+    paste0(
+      comma(legacy_quality$distinct_accounts), " distinct across ",
+      comma(legacy_quality$rows), " rows"
+    ),
+    paste0(
+      comma(campaign_quality$unmatched_constituent_ids), " unmatched constituents; ",
+      comma(campaign_quality$unmatched_marketing_codes), " unmatched codes; ",
+      comma(campaign_quality$response_year_mismatches), " response-year mismatches; ",
+      comma(campaign_quality$responses_equal_first_payment_date),
+      " of ", comma(campaign_quality$response_rows),
+      " responses equal first same-code payment date"
+    ),
+    comma(campaign_quality$exact_duplicates_in_selected_fields),
+    paste0(
+      comma(passport_quality$rows), " rows; ",
+      comma(passport_quality$duplicate_grain_keys), " duplicate keys; ",
+      comma(passport_quality$invalid_watch_share_rows), " invalid watch shares"
+    )
+  ),
+  treatment = c(
+    "No action required",
+    "Keep household members together during model testing",
+    "Exclude from person-level panel",
+    "Retain valid positive payments; zero-dollar rows do not define a gift",
+    "Excluded because it cannot join to a constituent",
+    "Remove exact duplicates before aggregation",
+    "Exclude documented SYN-ORPHAN recipient",
+    "Do not copy household amounts to each person; use a yes-or-no history link",
+    "Treat ta_account_id as a household account, not a unique row ID",
+    "Links pass; exclude response fields because they are derived from payments",
+    "Keep the rows because no unique source ID proves they are errors; count distinct code-years",
+    "Use valid person rows from the completed prior year; keep missing status separate"
+  )
+)
+
+kable(quality_findings, align = c("l", "l", "l"))
+```
+
+The supplied Passport rows have no duplicate person-year-genre keys or missing values. All title counts are positive, and all watch shares fall between 0 and 1. Nine rows linked to organizations are excluded. The observed records pass these checks, but the data still do not explain why a person-year is absent.
+
+The legacy table shows that `ta_account_id` identifies a household account, not a unique gift row: many gifts share the same account. In addition, 216,128 legacy rows have no constituent link and cannot be used in a person-level model. Valid links match the constituent table, and legacy gift amounts are not copied to every household member.
+
+Campaign response fields match the payment data, so they do not provide an independent signal known before the gift. They are excluded. Prior-year campaign assignment is retained as a possible feature, but it must be tested carefully because it reflects earlier staff targeting decisions.
+
+# Is the Target Feasible and Stable Over Time?
+
+## Question 1: Does each giving tier have enough examples for a model?
+
+The first question is whether each requested giving tier occurs often enough to support its own model. Event counts come before predictor analysis because a strong-looking pattern based on only a few outcomes is not reliable.
+
+```{r}
+#| label: tbl-annual-giving-context
+#| tbl-cap: "Annual recognized-giving population and higher-value tiers"
+
+annual_context <- annual_panel[, .(
+  active_donors = sum(credited_amount > 0),
+  active_below_1200 = sum(credited_amount > 0 & credited_amount < 1200),
+  at_least_1200 = sum(credited_amount >= 1200),
+  at_least_2000 = sum(credited_amount >= 2000),
+  at_least_5000 = sum(credited_amount >= 5000),
+  at_least_10000 = sum(credited_amount >= 10000)
+), by = fiscal_year]
+
+annual_context_display <- copy(annual_context)
+count_columns <- setdiff(names(annual_context_display), "fiscal_year")
+annual_context_display[, (count_columns) := lapply(.SD, comma), .SDcols = count_columns]
+kable(annual_context_display, align = c("r", rep("r", 6)))
+```
+
+Each year, about 31,000–38,000 people make a recognized gift, but only a small number reach the higher tiers. The prospect pool is the much larger group that gives more than $0 but remains below $1,200 at the score date.
+
+```{r}
+#| label: tbl-target-feasibility
+#| tbl-cap: "Next-year higher-value outcomes among active donors below $1,200"
+
+target_by_year <- panel[, .(
+  eligible_donors = .N,
+  eligible_households = uniqueN(household_id),
+  events_2000 = sum(reaches_2000),
+  rate_2000 = mean(reaches_2000),
+  events_5000 = sum(reaches_5000),
+  rate_5000 = mean(reaches_5000),
+  events_10000 = sum(reaches_10000),
+  rate_10000 = mean(reaches_10000)
+), by = score_fy]
+setorder(target_by_year, score_fy)
+
+target_display <- copy(target_by_year)
+target_display[, `:=`(
+  eligible_donors = comma(eligible_donors),
+  eligible_households = comma(eligible_households),
+  rate_2000 = percent(rate_2000, accuracy = 0.001),
+  rate_5000 = percent(rate_5000, accuracy = 0.001),
+  rate_10000 = percent(rate_10000, accuracy = 0.001)
+)]
+kable(target_display, align = c("r", "r", "r", "r", "r", "r", "r", "r", "r"))
+```
+
+```{r}
+#| label: fig-target-rate
+#| fig-cap: "Next-year $2,000 outcome rate by scoring group"
+
+ggplot(target_by_year, aes(x = factor(score_fy), y = rate_2000)) +
+  geom_col(fill = "#4472C4", width = 0.68) +
+  geom_text(
+    aes(label = paste0(percent(rate_2000, accuracy = 0.001), "\n", events_2000, " events")),
+    vjust = -0.25,
+    size = 3.3
+  ) +
+  scale_y_continuous(labels = label_percent(accuracy = 0.01), expand = expansion(mult = c(0, 0.18))) +
+  labs(
+    title = "Movement to $2,000 is rare and varies by year",
+    x = "Score fiscal year",
+    y = "Reached at least $2,000 next fiscal year"
+  )
+```
+
+Across `r comma(nrow(panel))` eligible donor-years, only `r comma(sum(panel$reaches_2000))` reach $2,000 in the next year, a rate of `r percent(mean(panel$reaches_2000), accuracy = 0.001)`. Only `r comma(sum(panel$reaches_5000))` reach $5,000 and `r comma(sum(panel$reaches_10000))` reach $10,000. There are too few of these higher-tier outcomes to train and test separate models. The $2,000 threshold is the only practical primary target in this release. The higher tiers can still be reported within the $2,000 results and reconsidered when more real history is available. Because even the $10,000 outcome is this rare, the data also cannot support a separate model for the business statement's approximate $15,000 upper range.
+
+Because the outcome is so rare, overall accuracy and ROC AUC can look good even when a prospect list is not useful. Model evaluation should focus on precision and lift within the number of donors fundraisers can review, precision-recall AUC, calibration, and the number of actual upgrades found.
+
+## Question 2: Can the latest year serve as a fair test?
+
+The outcome rate changes across years. The FY2025 scoring group has `r target_by_year[score_fy == 2025, events_2000]` events and a rate of `r percent(target_by_year[score_fy == 2025, rate_2000], accuracy = 0.001)`, compared with `r percent(target_by_year[score_fy < 2025, sum(events_2000) / sum(eligible_donors)], accuracy = 0.001)` in the earlier years combined. The business statement records a federal funding loss in 2025, so the latest outcome year may reflect a different fundraising environment. The timing suggests a possible shift, but the data do not show that the funding loss caused the higher rate.
+
+**New question raised by the EDA:** Will a model trained on earlier, lower-rate years give accurate probabilities for the FY2026 outcome year? Random cross-validation cannot answer this time-based question. The FY2025 scoring group must remain separate as the final historical test.
+
+```{r}
+#| label: tbl-validation-design
+#| tbl-cap: "Proposed time-based modeling design"
+
+validation_design <- panel[score_fy >= 2022, .(
+  donor_years = .N,
+  households = uniqueN(household_id),
+  events_2000 = sum(reaches_2000),
+  event_rate = mean(reaches_2000)
+), by = .(
+  phase = fcase(
+    score_fy %in% 2022:2023, "Training",
+    score_fy == 2024, "Validation",
+    score_fy == 2025, "Final historical test"
+  ),
+  score_years = fcase(
+    score_fy %in% 2022:2023, "FY2022–FY2023",
+    score_fy == 2024, "FY2024",
+    score_fy == 2025, "FY2025"
+  ),
+  outcome_years = fcase(
+    score_fy %in% 2022:2023, "FY2023–FY2024",
+    score_fy == 2024, "FY2025",
+    score_fy == 2025, "FY2026"
+  )
+)]
+validation_design[, phase := factor(
+  phase,
+  levels = c("Training", "Validation", "Final historical test")
+)]
+setorder(validation_design, phase)
+validation_display <- copy(validation_design)
+validation_display[, `:=`(
+  phase = as.character(phase),
+  donor_years = comma(donor_years),
+  households = comma(households),
+  event_rate = percent(event_rate, accuracy = 0.001)
+)]
+kable(validation_display, align = c("l", "l", "l", "r", "r", "r", "r"))
+```
+
+FY2021 remains useful for checking a model based only on giving history. It has no completed prior-year Passport or campaign data, so it should not be included in a model that uses those sources as though the missing values were observed zeros.
+
+## Longer-horizon feasibility
+
+```{r}
+#| label: tbl-three-year-target
+#| tbl-cap: "Observed progression to $2,000 within three fiscal years"
+
+three_year_summary <- panel[
+  !is.na(reaches_2000_within_3y),
+  .(
+    eligible_donors = .N,
+    events_within_3y = sum(reaches_2000_within_3y),
+    rate_within_3y = mean(reaches_2000_within_3y)
+  ),
+  by = score_fy
+]
+setorder(three_year_summary, score_fy)
+three_year_display <- copy(three_year_summary)
+three_year_display[, `:=`(
+  eligible_donors = comma(eligible_donors),
+  rate_within_3y = percent(rate_within_3y, accuracy = 0.01)
+)]
+kable(three_year_display, align = c("r", "r", "r", "r"))
+```
+
+The three-year target produces more events, but only the FY2021–FY2023 scoring groups have three complete years of follow-up. Their follow-up periods overlap and all occur before the latest fundraising environment. The three-year target is worth testing, but it should remain secondary to the one-year target and should not be described as a fully tested alternative.
+
+# Giving Patterns and Movement to $2,000
+
+## Question 3: Do current amount and recent direction identify upgrade candidates?
+
+```{r}
+#| label: fig-current-amount
+#| fig-cap: "Next-year $2,000 outcome by current recognized-giving band"
+
+amount_summary <- panel[, .(
+  eligible_donors = .N,
+  events_2000 = sum(reaches_2000),
+  rate_2000 = mean(reaches_2000)
+), by = current_amount_band]
+setorder(amount_summary, current_amount_band)
+
+ggplot(amount_summary, aes(x = current_amount_band, y = rate_2000)) +
+  geom_col(fill = "#4472C4", width = 0.7) +
+  geom_text(
+    aes(label = paste0(percent(rate_2000, accuracy = 0.001), "\n", events_2000, " events")),
+    vjust = -0.25,
+    size = 3.2
+  ) +
+  scale_y_continuous(labels = label_percent(accuracy = 0.01), expand = expansion(mult = c(0, 0.18))) +
+  labs(
+    title = "Higher current giving narrows the prospect pool but does not remove rarity",
+    x = "Recognized giving in score fiscal year",
+    y = "Reached at least $2,000 next fiscal year"
+  )
+```
+
+Current amount separates the groups most clearly. Donors who give $500–$1,199 in the score year account for `r amount_summary[current_amount_band == "$500–1,199", events_2000]` of the `r sum(amount_summary$events_2000)` next-year $2,000 outcomes. Their outcome rate is `r percent(amount_summary[current_amount_band == "$500–1,199", rate_2000], accuracy = 0.001)`. The $250–$499 group contributes another `r amount_summary[current_amount_band == "$250–499", events_2000]` outcomes, while the three lower groups contribute only `r sum(amount_summary[current_amount_band %in% c("$1–49", "$50–99", "$100–249"), events_2000])` combined. Current amount must therefore be part of the ranking. Any more complex model should also be compared with a simple list of donors who are already closest to $2,000.
+
+Amount alone does not show whether giving is rising, falling, or staying steady. The next analysis compares the score year with the previous fiscal year.
+
+```{r}
+#| label: fig-giving-trajectory
+#| fig-cap: "Next-year $2,000 outcome by recent giving trajectory"
+
+trajectory_summary <- panel[score_fy >= 2022, .(
+  eligible_donors = .N,
+  events_2000 = sum(reaches_2000),
+  rate_2000 = mean(reaches_2000)
+), by = trajectory]
+setorder(trajectory_summary, trajectory)
+
+ggplot(trajectory_summary, aes(x = trajectory, y = rate_2000)) +
+  geom_col(fill = "#2A9D8F", width = 0.7) +
+  geom_text(
+    aes(label = paste0(percent(rate_2000, accuracy = 0.001), "\n", events_2000, " events")),
+    vjust = -0.25,
+    size = 3.2
+  ) +
+  scale_y_continuous(labels = label_percent(accuracy = 0.01), expand = expansion(mult = c(0, 0.18))) +
+  labs(
+    title = "Recent direction adds context to the current amount",
+    x = NULL,
+    y = "Reached at least $2,000 next fiscal year"
+  ) +
+  theme(axis.text.x = element_text(angle = 15, hjust = 1))
+```
+
+The initial result is unexpected. Donors whose giving fell by at least 25% have the highest next-year $2,000 rate before other differences are considered. Newly active or reactivated donors have the lowest rate. This may reflect a rebound, but the groups may also differ in current amount or earlier giving history.
+
+**New question raised by the EDA:** Does the apparent rebound remain when donors are compared within the same current giving range?
+
+```{r}
+#| label: tbl-trajectory-within-amount
+#| tbl-cap: "Trajectory within the two amount bands containing most $2,000 events"
+
+trajectory_amount <- panel[
+  score_fy >= 2022 & current_amount >= 250,
+  .(
+    eligible_donors = .N,
+    events_2000 = sum(reaches_2000),
+    rate_2000 = mean(reaches_2000)
+  ),
+  by = .(current_amount_band, trajectory)
+]
+setorder(trajectory_amount, current_amount_band, trajectory)
+trajectory_amount_display <- copy(trajectory_amount)
+trajectory_amount_display[, `:=`(
+  eligible_donors = comma(eligible_donors),
+  rate_2000 = percent(rate_2000, accuracy = 0.001)
+)]
+kable(trajectory_amount_display, align = c("l", "l", "r", "r", "r"))
+```
+
+The table compares giving direction within the two amount ranges that contain most of the outcomes. Some cells still have very few events, so their rates are unstable. Giving direction should be tested only after current amount is included. It should not be used by itself to select prospects or interpreted as a cause of future giving.
+
+The size of the apparent rebound raises a more important question: how many people now below $1,200 were already major donors in an earlier year?
+
+```{r}
+#| label: tbl-former-major-history
+#| tbl-cap: "Next-year $2,000 outcomes by observed prior major-donor history"
+
+former_major_summary <- panel[score_fy >= 2022, .(
+  eligible_donors = .N,
+  events_2000 = sum(reaches_2000),
+  rate_2000 = mean(reaches_2000),
+  median_current_amount = median(current_amount)
+), by = .(
+  prior_status = ifelse(
+    previously_at_1200,
+    "Previously at or above $1,200",
+    "No observed prior year at $1,200"
+  )
+)]
+
+former_major_display <- copy(former_major_summary)
+former_major_display[, `:=`(
+  eligible_donors = comma(eligible_donors),
+  rate_2000 = percent(rate_2000, accuracy = 0.001),
+  median_current_amount = dollar(median_current_amount)
+)]
+kable(former_major_display, align = c("l", "r", "r", "r", "r"))
+```
+
+Prior major-donor history explains much of the rebound pattern. From FY2022 through FY2025, only `r comma(former_major_summary[prior_status == "Previously at or above $1,200", eligible_donors])` eligible donor-years come from former major donors, but they account for `r former_major_summary[prior_status == "Previously at or above $1,200", events_2000]` of the `r sum(former_major_summary$events_2000)` next-year $2,000 outcomes. Their outcome rate is `r percent(former_major_summary[prior_status == "Previously at or above $1,200", rate_2000], accuracy = 0.001)`, more than 300 times the `r percent(former_major_summary[prior_status == "No observed prior year at $1,200", rate_2000], accuracy = 0.001)` rate for donors with no observed prior year at or above $1,200.
+
+This finding changes how the target should be understood. It currently combines two different groups: **former major donors returning to higher giving** and **donors reaching a higher level for the first observed time**. Former major donors may be strong prospects, but they should not be presented as newly discovered upgrade candidates. PBS Utah should decide whether the two groups belong in one workflow or in separate rankings. If the goal is first-time progression only, the FY2022–FY2025 groups contain just `r former_major_summary[prior_status == "No observed prior year at $1,200", events_2000]` outcomes, which makes reliable validation much harder.
+
+## Question 4: Does recurring giving add useful information?
+
+The business statement asks for recurring support to be measured as an annual value. This release contains payments for complete fiscal years but no separate schedule of future commitments. `current_recurring_amount` is therefore the total recurring amount actually paid during the score year. It does not estimate future payments that are not in the data.
+
+```{r}
+#| label: tbl-recurring-signal
+#| tbl-cap: "Next-year $2,000 outcomes by current amount and realized recurring activity"
+
+recurring_summary <- panel[, .(
+  eligible_donors = .N,
+  events_2000 = sum(reaches_2000),
+  rate_2000 = mean(reaches_2000)
+), by = .(
+  current_amount_band,
+  recurring_status = ifelse(recurring_observed, "Recurring payment observed", "No recurring payment observed")
+)]
+setorder(recurring_summary, current_amount_band, recurring_status)
+
+recurring_display <- copy(recurring_summary)
+recurring_display[, `:=`(
+  eligible_donors = comma(eligible_donors),
+  rate_2000 = percent(rate_2000, accuracy = 0.001)
+)]
+kable(recurring_display, align = c("l", "l", "r", "r", "r"))
+```
+
+Recurring status is compared within current giving ranges so the result is not simply driven by annual amount. It does not show a consistent advantage. In both upper amount ranges, donors with recurring payments have lower unadjusted outcome rates than donors without them, while the lower ranges contain almost no outcomes. Recurring status should not be used alone to rank prospects. A model may still test a small set of continuity measures, but payment count, active months, and recurring amount should not all be treated as separate independent signals.
+
+# Passport, Campaign, and Legacy History
+
+## Question 5: Does Passport engagement add useful information?
+
+```{r}
+#| label: tbl-passport-signal
+#| tbl-cap: "Next-year $2,000 outcomes by availability and level of prior-year Passport engagement"
+
+passport_median_titles <- median(panel[passport_observed == TRUE, passport_titles])
+passport_signal <- panel[score_fy >= 2022, .(
+  eligible_donors = .N,
+  events_2000 = sum(reaches_2000),
+  rate_2000 = mean(reaches_2000)
+), by = .(
+  passport_group = fcase(
+    !passport_observed, "Passport not observed",
+    passport_titles <= passport_median_titles,
+    paste0("Observed: ≤", comma(passport_median_titles), " titles"),
+    default = paste0("Observed: >", comma(passport_median_titles), " titles")
+  )
+)]
+
+passport_display <- copy(passport_signal)
+passport_display[, `:=`(
+  eligible_donors = comma(eligible_donors),
+  rate_2000 = percent(rate_2000, accuracy = 0.001)
+)]
+kable(passport_display, align = c("l", "r", "r", "r"))
+```
+
+The observed Passport records are usable, but the meaning of a missing record is unknown. The table therefore keeps “Passport not observed” separate from two broad viewing groups instead of treating missing records as zero viewing. More titles do not correspond to a higher outcome rate: the higher-viewing group has a lower rate than the lower-viewing group, and both are below the unobserved group. This result does not support using Passport volume by itself to rank prospects.
+
+Passport may still help after giving amount and donor history are considered. The modeling phase should compare a giving-history model with the same model plus all Passport features as one optional group. Missing engagement values should be handled without turning unobserved people into zero viewers. Passport availability should never be required for a person to receive a score.
+
+## Question 6: Can campaign and legacy history be used consistently over time?
+
+The coverage plot shows that these sources change over time. Linked legacy history becomes less common in later scoring groups, while campaign coverage grows as more solicitation history accumulates. A model could use either pattern as an indirect marker of score year or donor tenure rather than learning a useful donor relationship.
+
+Campaign response fields cannot be used because they are derived from payments. Prior-year campaign exposure can be tested as an optional group of features, but it reflects earlier organizational targeting as well as donor history. Legacy data are safest as a yes-or-no history flag rather than a dollar amount. Both feature groups should be tested separately to see whether they improve predictions instead of merely identifying a data-source era.
+
+# Overlap Among Candidate Predictors
+
+## Question 7: Which history measures repeat the same information?
+
+```{r}
+#| label: fig-predictor-correlation
+#| fig-cap: "Correlations among transformed giving-history predictors"
+
+correlation_data <- panel[score_fy >= 2022, .(
+  `Current amount` = log1p(current_amount),
+  `Prior-year amount` = log1p(previous_year_amount),
+  `History amount` = log1p(history_amount),
+  `Current gift count` = log1p(current_gifts),
+  `Active months` = current_active_months,
+  `Active giving years` = active_giving_years,
+  `Recurring amount` = log1p(current_recurring_amount),
+  `Campaign codes` = log1p(campaign_codes_observed)
+)]
+
+cor_matrix <- round(cor(correlation_data), 2)
+cor_long <- as.data.table(as.table(cor_matrix))
+setnames(cor_long, c("predictor_x", "predictor_y", "correlation"))
+
+ggplot(cor_long, aes(x = predictor_x, y = predictor_y, fill = correlation)) +
+  geom_tile(color = "white", linewidth = 0.3) +
+  geom_text(aes(label = sprintf("%.2f", correlation)), size = 3) +
+  scale_fill_gradient2(
+    low = "#B2182B", mid = "white", high = "#2166AC",
+    midpoint = 0, limits = c(-1, 1)
+  ) +
+  coord_equal() +
+  labs(
+    title = "Several features restate the same giving behavior",
+    x = NULL,
+    y = NULL,
+    fill = "Correlation"
+  ) +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    legend.position = "right"
+  )
+```
+
+Annual amount, payment count, active months, and recurring amount describe overlapping parts of the same giving behavior. With only `r comma(sum(panel$reaches_2000))` primary outcomes, including every measure in an ordinary model would make the estimates unstable and difficult to explain. The modeling phase should compare a small logistic regression, a penalized logistic regression, and one simple tree-based model that can capture interactions.
+
+Cultivation and portfolio fields are intentionally left out. They record which donors staff selected and contacted, not just donor characteristics. The annual holdout may support a separate study of whether contact changes giving, but these fields do not belong in the baseline prospect score.
+
+# EDA Findings and Modeling Implications
+
+## Data quality
+
+- Recognized giving includes positive direct payments linked to a person plus positive soft credits after exact duplicates are removed. Organization records, unmatched IDs, zero-dollar rows, and orphan soft credits are excluded from person-level giving.
+- Legacy household gift amounts are not copied to every linked person. The model uses only a yes-or-no legacy-history flag until PBS Utah approves an allocation rule.
+- Campaign response fields are excluded because they reproduce payment outcomes. Repeated non-response rows are kept because the source has no unique row identifier that would prove they are errors.
+- Passport rows pass the internal data checks, but a missing person-year can mean no linked account, no consent, or no viewing. Missing engagement remains unavailable and is marked with a separate observation flag.
+- Current snapshot fields, demographics, identifiers, cultivation decisions, and portfolio fields are excluded from the baseline model. Spouse IDs are used only to keep households together during testing and list construction.
+
+## Target
+
+- The business question concerns movement to higher giving, not whether someone makes any future gift. Eligible donors gave more than $0 but less than $1,200 in the score year. The primary outcome is giving at least $2,000 in the next fiscal year.
+- The $2,000 outcome is extremely rare but has enough examples for a cautious ranking experiment. The $5,000, $10,000, and approximate $15,000 tiers do not have enough outcomes for separate models.
+- Nearly half of the FY2022–FY2025 $2,000 outcomes are former major donors returning to higher giving. PBS Utah must decide whether they belong in the main ranking or in a separate reactivation list.
+- The FY2025 scoring group has a higher outcome rate than earlier groups. It should remain separate as the final historical test so changes over time remain visible.
+- Only three early scoring groups have complete three-year follow-up, and their outcome periods overlap. The three-year target should remain a secondary test.
+
+## Important predictors
+
+- Current recognized amount shows how close a donor already is to $2,000 and is the clearest baseline predictor. The model should allow its relationship with the outcome to bend rather than assume that every additional dollar has the same effect.
+- Prior major-donor history separates returning major donors from donors progressing for the first observed time. It should be visible to fundraisers and may require a separate list or model.
+- Recent giving direction separates increasing, stable, decreasing, and newly active donors. Its apparent rebound should be tested only after current amount and prior major-donor history are included.
+- Payment count, active months, and recurring amount all describe giving continuity. Recurring status does not show a consistent advantage within current giving ranges, so the model should use only a small, carefully selected set of continuity measures.
+- Passport title count is not convincing by itself: more observed titles do not correspond to a higher outcome rate. Passport should be tested as one optional feature group, not required in the baseline model.
+- Legacy linkage and prior-year campaign exposure may add context, but their changing coverage could identify the data period or earlier staff choices instead of donor potential.
+
+## Weak or dead-end findings
+
+- Predicting any FY2026 gift is set aside because it answers a retention or acquisition question, not the higher-value donor question.
+- Separate $5,000 and $10,000 models are set aside because 13 and 9 outcomes across all scoring groups are not enough for reliable testing.
+- Campaign `responded`, `response_type`, and `responded_date` are excluded because they are derived from payments and reveal information about the outcome.
+- Recurring status and Passport title count are not used by themselves to rank donors because neither shows a consistent relationship with the outcome after relevant comparisons.
+- Geography, gender, constituent type, and other undated administrative fields are not needed for the first model and may create fairness or portability concerns.
+- Cultivation data record annual selection, contact, and holdout assignments. They are excluded from the prospect model and require a separate study if PBS Utah wants to estimate the effect of contact.
+
+## Relationships to test during modeling
+
+- Compare a log-transformed current amount with flexible curves or simple tree splits, especially near the upper end of the eligible range.
+- Test whether giving direction improves the ranking after current amount is included.
+- Identify former major donors before testing giving direction so a return to past giving is not mistaken for first-time progression.
+- Test at most one simple interaction between current amount and a continuity measure, such as active months or recurring status.
+- Add the Passport measures together and test whether they improve precision, calibration, and results for donors with and without observed Passport data. Do not choose individual genres based on this EDA.
+- Check whether the model needs year-specific adjustment because the latest outcome rate is higher than earlier rates.
+
+## Overlapping predictors
+
+Current amount, historical amount, gift count, active months, and recurring amount overlap. With so few outcomes, a model may fit the sample well but estimate unstable effects. The first baseline should use a small set chosen in advance. Penalized models and repeated time-based checks can then show whether additional measures add reliable information.
+
+## Recommended next steps for modeling
+
+1. Train a simple $2,000 ranking model on FY2022–FY2023, make model choices using FY2024, and reserve FY2025 as the final test with FY2026 outcomes. Use FY2021 only to check a giving-history-only model.
+2. Compare a small logistic regression, a penalized logistic regression, and one shallow tree-based model. Choose settings based on precision or lift at the number of prospects fundraisers can actually review, not overall accuracy.
+3. Add feature groups in stages: giving history first, then continuity, legacy and campaign context, and Passport last. Report how much each group improves the model and how many donors have the required data.
+4. Confirm whether former major donors belong in the main ranking. Compare a combined model with separate reporting or separate models for former major donors and donors who have never reached $1,200 in the observed modern history.
+5. Keep spouses in the same testing group and consider limiting the final list to one person per household. Never split donor-year rows randomly.
+6. Report precision-recall AUC, calibration, precision, lift, and the number of outcomes found at realistic list sizes. Also report results by score year, prior major-donor status, and Passport availability.
+7. If the final year receives inaccurate probabilities, test a simple probability adjustment or give more weight to recent training years before adding model complexity. Do not reuse the final test year to choose features.
+8. Report $5,000 and $10,000 as outcomes within the $2,000 ranking. Reconsider separate higher-tier models only after more real outcomes are available.
+
+# Reproducibility and Transparency
+
+```{r}
+#| label: tbl-reproducibility
+#| tbl-cap: "Runtime and package versions used for this notebook"
+
+runtime <- data.table(
+  component = c("R", "data.table", "ggplot2", "scales", "knitr", "lubridate"),
+  version = c(
+    paste(R.version$major, R.version$minor, sep = "."),
+    as.character(packageVersion("data.table")),
+    as.character(packageVersion("ggplot2")),
+    as.character(packageVersion("scales")),
+    as.character(packageVersion("knitr")),
+    as.character(packageVersion("lubridate"))
+  )
+)
+kable(runtime, align = c("l", "l"))
+```
+
+All file paths are resolved inside the project, all required packages are loaded in the notebook, and each object is created before it is used. The source files are read but never changed. The notebook stops with an error if a required Git LFS file has not been downloaded. Passport is required for this EDA, but Passport features remain optional for modeling and missing records are never changed to zero viewing.
+
+## AI Use Note
+
+ChatGPT was used to inspect the project files and business problem statement, profile the CSV files, revise the R and `data.table` code when needed, and organize the notebook.
+
+AI-generated text and code were checked against the synthetic data. The review covered joins, keys, duplicate records, date ranges, target construction, household grouping, feature timing, event counts, and the rates reported in the notebook. The notebook was also run from a new R process to verify that the code executed in order and that the rendered results matched the written analysis.
